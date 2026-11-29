@@ -236,12 +236,17 @@
   .bar > i { display: block; height: 100%; background: var(--accent); }
 
   /* ---------- the choices on the Settings screen (lib/prefs.js) ---------- */
-  /* Text size scales the whole page, so every hand-sized px grows together. */
+  /* Text size scales the page column, so every hand-sized px grows together.
+     Only the column: anything pinned to the screen (bottom tab bar, timers,
+     photo viewer) lives outside it, because iPhone Safari misplaces a fixed
+     element inside a zoomed one — the bar would drift up the screen while
+     scrolling. Those pinned pieces scale their own text instead. */
   html { --zoom: 1; --tabbar-space: 0px; }
-  body { zoom: var(--zoom); }
+  .wrap { zoom: var(--zoom); }
   /* Zoomed text mustn't make the page wider than the phone: the column is
      narrowed by the same factor, so it still fits edge to edge. */
   .wrap { max-width: min(640px, calc(100vw / var(--zoom))); }
+  .tabs[hidden] { display: none; }
   /* Tabs: icon + label. Top: a row that scrolls sideways if it must. Bottom:
      fixed under your thumb, clear of the iPhone home bar. */
   .tabs { overflow-x: auto; scrollbar-width: none; }
@@ -249,13 +254,15 @@
   .tab { display: flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; min-width: 0; }
   .tab .ti { font-size: 15px; line-height: 1; }
   .tabs.bottom { position: fixed; left: 0; right: 0; bottom: 0; z-index: 50; margin: 0; border-radius: 0;
+                 transform: translateZ(0); will-change: transform;   /* its own layer: no jumping while iOS scrolls */
                  background: var(--surface); border-top: 1px solid var(--border); box-shadow: 0 -6px 20px rgba(0,0,0,.18);
                  padding: 6px max(8px, env(safe-area-inset-left)) calc(6px + env(safe-area-inset-bottom)); justify-content: center; }
-  .tabs.bottom .tab { flex-direction: column; gap: 3px; max-width: 104px; font-size: 11px; padding: 6px 2px; }
-  .tabs.bottom .tab .ti { font-size: 20px; }
+  .tabs.bottom .tab { flex-direction: column; gap: 3px; max-width: calc(104px * var(--zoom)); font-size: calc(11px * var(--zoom)); padding: 6px 2px; }
+  .tabs.bottom .tab .ti { font-size: calc(20px * var(--zoom)); }
   .tabs.bottom .tab.active { background: var(--accent-soft); color: var(--accent-ink); box-shadow: none; font-weight: 600; }
-  html[data-tabs="bottom"] { --tabbar-space: calc(66px + env(safe-area-inset-bottom)); }
-  html[data-tabs="bottom"] .wrap { padding-bottom: calc(var(--tabbar-space) + 24px); }
+  html[data-tabs="bottom"] { --tabbar-space: calc(66px * var(--zoom) + env(safe-area-inset-bottom)); }
+  /* the column is zoomed, so its padding is in zoomed px: divide back out */
+  html[data-tabs="bottom"] .wrap { padding-bottom: calc(var(--tabbar-space) / var(--zoom) + 24px); }
   /* Compact: more on screen. */
   html[data-density="compact"] .wrap { padding-top: 14px; }
   html[data-density="compact"] .row { padding: 6px 8px; margin-bottom: 4px; gap: 6px; }
@@ -266,6 +273,7 @@
   html[data-big="1"] .check { width: 34px; height: 34px; font-size: 18px; border-radius: 8px; }
   html[data-big="1"] .btn { padding: 14px; font-size: 16px; }
   html[data-big="1"] .tab { padding-top: 10px; padding-bottom: 10px; }
+  html[data-big="1"][data-tabs="bottom"] { --tabbar-space: calc(74px * var(--zoom) + env(safe-area-inset-bottom)); }
   /* Decorations off: no drips, cobwebs, grain, flicker or glow. */
   html[data-decor="off"] { --bg-glow: none; --grain: none; --web: none; --drip: none; --drip-space: 0px;
                            --title-glow: none; --accent-glow: none; --title-caps: normal; }
@@ -359,6 +367,7 @@
 </head>
 <body>
 <div class="snow" aria-hidden="true"></div>
+<div id="overlays"></div>
 <div class="sleigh" aria-hidden="true"><span>🦌</span><span>🦌</span><span>🦌</span><span>🛷🎅</span><span class="trail">✨✨</span></div>
 <div class="wrap">
   <div class="head">
@@ -378,7 +387,7 @@
 
   <!-- The app (hidden until logged in) -->
   <div id="app" style="display:none">
-    <div class="tabs" id="tabs" role="tablist"></div>
+    <div class="tabs" id="tabs" role="tablist" hidden></div>
     <div id="netStatus" class="net-status" role="status" style="display:none"></div>
     <div id="view"></div>
   </div>
@@ -1173,6 +1182,10 @@ function renderTabs() {
   const el = $("#tabs");
   if (!el) return;
   el.className = `tabs ${prefs.tabsAt}`;
+  // At the bottom it's pinned to the screen, so it goes outside the zoomed
+  // column; at the top it sits in the column, between the title and the page.
+  if (prefs.tabsAt === "bottom") { if (el.parentNode !== document.body) document.body.appendChild(el); }
+  else { const ns = $("#netStatus"); if (ns && el.nextElementSibling !== ns) ns.parentNode.insertBefore(el, ns); }
   el.innerHTML = visibleTabs(prefs).map(t => `
     <button class="tab ${tab === t.key ? "active" : ""}" data-tab="${t.key}" role="tab" aria-selected="${tab === t.key}">
       <span class="ti" aria-hidden="true">${tabIcon(t, prefs.wording)}</span><span class="tl">${esc(tabLabel(t, prefs.wording))}</span></button>`).join("");
@@ -1215,7 +1228,9 @@ function render() {
     tab === "pantry" ? pantryView() :
     tab === "plan" ? planView() :
     tab === "public" ? publicView() :
-    savedView()) + lightboxHtml() + timerWidget();
+    savedView());
+  // Pinned to the screen, so outside the zoomed column (see the CSS on .wrap).
+  $("#overlays").innerHTML = lightboxHtml() + timerWidget();
   // keep the timer stack clear of the content behind it
   document.body.style.paddingBottom = timers.length ? `${timers.length * 72 + 26}px` : "";
   wire();
@@ -3997,6 +4012,7 @@ function wireAuth() {
 
 function showAuth() {
   $("#app").style.display = "none";
+  $("#tabs").hidden = true;
   $("#auth").style.display = "block";
   $("#auth").innerHTML = authScreen();
   wireAuth();
@@ -4019,6 +4035,7 @@ async function submitAuth() {
 async function startApp(user) {
   $("#auth").style.display = "none";
   $("#app").style.display = "block";
+  $("#tabs").hidden = false;
   tab = startTab(); viewing = null;
   const sb = $("#settingsBtn"); if (sb) sb.style.display = "";
   renderTabs();
