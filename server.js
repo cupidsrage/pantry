@@ -14,7 +14,7 @@ import { summarizeSpend } from "./lib/spend.js";
 import { eatAtMs, mealTimes, thawAtMs, isDue, localDay, REMINDER_WINDOW_MS } from "./lib/schedule.js";
 import { weekDates, normalizeProposal, summarizePlan, cookedRecipes, batchSize } from "./lib/planner.js";
 import { planShoppingList, estimateListCost } from "./lib/shopping.js";
-import { findDuplicateRecipe } from "./lib/recipes.js";
+import { findDuplicateRecipe, waterFromSteps } from "./lib/recipes.js";
 import { expiryDigest, DIGEST_HOUR } from "./lib/waste.js";
 import { readBackup, planRestore, describeRestore, BACKUP_VERSION } from "./lib/backup.js";
 import { cleanOps } from "./lib/offline.js";
@@ -163,6 +163,38 @@ db.exec(`
 function columns(table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
 }
+// One-time data fixes, each recorded by name so it runs once per database —
+// a later edit by the user (say, deleting the water line) is never undone.
+db.exec("CREATE TABLE IF NOT EXISTS data_fixes (name TEXT PRIMARY KEY, ran_at TEXT)");
+function onceOnly(name, fn) {
+  if (db.prepare("SELECT 1 FROM data_fixes WHERE name = ?").get(name)) return;
+  db.transaction(() => {
+    const changed = fn();
+    db.prepare("INSERT INTO data_fixes (name, ran_at) VALUES (?, datetime('now'))").run(name);
+    if (changed) console.log(`data fix ${name}: updated ${changed} row(s)`);
+  })();
+}
+
+// Recipes imported while the importer skipped water: rebuild the water line
+// from each recipe's own steps (see waterFromSteps). Recipes that already list
+// water, or whose steps never use it, are left alone.
+function backfillWater() {
+  onceOnly("2026-12-water-from-steps", () => {
+    const upd = db.prepare("UPDATE recipes SET ingredients = ? WHERE id = ?");
+    let changed = 0;
+    for (const r of db.prepare("SELECT id, ingredients, steps FROM recipes").all()) {
+      let ings, steps;
+      try { ings = JSON.parse(r.ingredients); steps = JSON.parse(r.steps); } catch { continue; }
+      if (!Array.isArray(ings) || ings.some((i) => i && isTapWater(i.name))) continue;
+      const water = waterFromSteps(steps);
+      if (!water) continue;
+      upd.run(JSON.stringify([...ings, water]), r.id);
+      changed++;
+    }
+    return changed;
+  });
+}
+
 function migrate() {
   // list: needs `packages`; old schema had `qty`
   const listCols = columns("list");
@@ -247,6 +279,7 @@ function migrate() {
   if (!columns("list").includes("section")) db.exec(`ALTER TABLE list ADD COLUMN section TEXT DEFAULT ''`);
 }
 migrate();
+backfillWater();
 
 // ---------- auth ----------
 const INVITE_CODE = process.env.INVITE_CODE || ""; // required to register

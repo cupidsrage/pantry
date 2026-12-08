@@ -258,3 +258,8 @@ test("water shows in the session list but is never taken from the pantry", () =>
   assert.ok(mergeIngredients(dishes).some((g) => g.name === "water"));
   assert.deepEqual(cookItems(dishes).map((i) => i.name), ["rice"]);
 });
+
+test("water with no amount shows no fake '0'", () => {
+  const m = mergeIngredients([{ title: "Pasta", ingredients: [{ name: "water", use_qty: "", use_unit: "", use_base: 0, base_unit: "ml" }] }]);
+  assert.equal(m[0].amount, "");
+});

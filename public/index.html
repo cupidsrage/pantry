@@ -1634,7 +1634,7 @@ function recipeDetailView() {
             }
             return `<div style="display:flex;align-items:baseline;gap:8px;padding:3px 0">
               <span style="width:8px;height:8px;border-radius:50%;background:${dot};flex:none;transform:translateY(-1px)"></span>
-              <span style="flex:1">${niceQty(i.use_qty * servings)} ${esc(i.use_unit)} ${esc(i.name)}${note}</span>
+              <span style="flex:1">${Number(i.use_qty) > 0 ? `${niceQty(i.use_qty * servings)} ${esc(i.use_unit)} ` : ""}${esc(i.name)}${note}</span>
             </div>`;
           }).join("")}
         </div>
@@ -1864,7 +1864,7 @@ function cookIngredientsPanel(r) {
   const used = ings.filter(i => ingInStep(i.name, stepWords));
   const rest = ings.filter(i => !used.includes(i));
   const line = (i, strong) => {
-    const amt = `${niceQty(i.use_qty * servings)} ${i.use_unit || ""}`.trim();
+    const amt = Number(i.use_qty) > 0 ? `${niceQty(i.use_qty * servings)} ${i.use_unit || ""}`.trim() : "";
     return `<div style="display:flex;gap:10px;padding:3px 0;font-size:15px;${strong ? "font-weight:600;color:var(--text-strong)" : "color:var(--text-2)"}">
       <span style="flex:none;min-width:80px;text-align:right;color:var(--sky-ink)">${esc(amt)}</span>
       <span style="flex:1">${esc(i.name)}</span>
@@ -2516,7 +2516,7 @@ function cookPrepPanel() {
           <span style="flex:1">${esc(g.name)}
             ${g.parts.length > 1
               ? `<span class="meta" style="margin-left:6px">${g.parts.map(pt =>
-                  `${niceQty(pt.qty)}${pt.unit && pt.unit !== "count" ? ` ${esc(pt.unit)}` : ""} for ${esc(pt.title)}`).join(" + ")}</span>`
+                  `${pt.qty > 0 ? `${niceQty(pt.qty)}${pt.unit && pt.unit !== "count" ? ` ${esc(pt.unit)}` : ""}` : "some"} for ${esc(pt.title)}`).join(" + ")}</span>`
               : ""}
             ${isShort ? `<span style="color:var(--warn-ink);font-size:12px;margin-left:6px">short ${esc(showUS(+(g.use_base - have).toFixed(2), g.base_unit))}</span>` : ""}
           </span>
