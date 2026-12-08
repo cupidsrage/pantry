@@ -7,14 +7,14 @@ import { readFileSync, existsSync, mkdirSync, writeFileSync, renameSync } from "
 
 // Logic shared with the browser — see lib/units.js. Served at /lib below so the
 // front end runs the exact same code rather than a second copy of the rules.
-import { norm } from "./lib/units.js";
+import { norm, isTapWater } from "./lib/units.js";
 import { planConsumption } from "./lib/pantry.js";
 import { expiryLabel } from "./lib/expiry.js";
 import { summarizeSpend } from "./lib/spend.js";
 import { eatAtMs, mealTimes, thawAtMs, isDue, localDay, REMINDER_WINDOW_MS } from "./lib/schedule.js";
 import { weekDates, normalizeProposal, summarizePlan, cookedRecipes, batchSize } from "./lib/planner.js";
 import { planShoppingList, estimateListCost } from "./lib/shopping.js";
-import { findDuplicateRecipe } from "./lib/recipes.js";
+import { findDuplicateRecipe, waterFromSteps } from "./lib/recipes.js";
 import { expiryDigest, DIGEST_HOUR } from "./lib/waste.js";
 import { readBackup, planRestore, describeRestore, BACKUP_VERSION } from "./lib/backup.js";
 import { cleanOps } from "./lib/offline.js";
@@ -163,6 +163,38 @@ db.exec(`
 function columns(table) {
   return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
 }
+// One-time data fixes, each recorded by name so it runs once per database —
+// a later edit by the user (say, deleting the water line) is never undone.
+db.exec("CREATE TABLE IF NOT EXISTS data_fixes (name TEXT PRIMARY KEY, ran_at TEXT)");
+function onceOnly(name, fn) {
+  if (db.prepare("SELECT 1 FROM data_fixes WHERE name = ?").get(name)) return;
+  db.transaction(() => {
+    const changed = fn();
+    db.prepare("INSERT INTO data_fixes (name, ran_at) VALUES (?, datetime('now'))").run(name);
+    if (changed) console.log(`data fix ${name}: updated ${changed} row(s)`);
+  })();
+}
+
+// Recipes imported while the importer skipped water: rebuild the water line
+// from each recipe's own steps (see waterFromSteps). Recipes that already list
+// water, or whose steps never use it, are left alone.
+function backfillWater() {
+  onceOnly("2026-12-water-from-steps", () => {
+    const upd = db.prepare("UPDATE recipes SET ingredients = ? WHERE id = ?");
+    let changed = 0;
+    for (const r of db.prepare("SELECT id, ingredients, steps FROM recipes").all()) {
+      let ings, steps;
+      try { ings = JSON.parse(r.ingredients); steps = JSON.parse(r.steps); } catch { continue; }
+      if (!Array.isArray(ings) || ings.some((i) => i && isTapWater(i.name))) continue;
+      const water = waterFromSteps(steps);
+      if (!water) continue;
+      upd.run(JSON.stringify([...ings, water]), r.id);
+      changed++;
+    }
+    return changed;
+  });
+}
+
 function migrate() {
   // list: needs `packages`; old schema had `qty`
   const listCols = columns("list");
@@ -247,6 +279,7 @@ function migrate() {
   if (!columns("list").includes("section")) db.exec(`ALTER TABLE list ADD COLUMN section TEXT DEFAULT ''`);
 }
 migrate();
+backfillWater();
 
 // ---------- auth ----------
 const INVITE_CODE = process.env.INVITE_CODE || ""; // required to register
@@ -482,7 +515,7 @@ app.post("/api/list/sync", requireAuth, (req, res) => {
 app.post("/api/cook", requireAuth, (req, res) => {
   const items = req.body.items || []; // [{name, use_base}]
   const tx = db.transaction(() => {
-    for (const it of items) consumePantry(req.userId, it.name, it.use_base);
+    for (const it of items) if (!isTapWater(it.name)) consumePantry(req.userId, it.name, it.use_base);
   });
   tx();
   res.json({ ok: true });
@@ -719,7 +752,7 @@ Field meaning:
 - ub: q converted to b (1 tbsp flour=8 g; 2 cloves garlic=2 count; 1 lemon=1 count)
 - pl: what you buy ("5 lb bag","head","bunch","1 lb","stick","each")
 - pb: amount of b in ONE package (5 lb bag flour=2265; head garlic=10; bunch parsley=30; lemon=1; stick butter=113)
-${includeSteps ? "- s: ordered cooking steps, each a short plain sentence\n" : ""}Rules: realistic US package sizes. Whole items sold individually -> b "count", pb 1, pl "each". Garlic -> count in cloves, head ~10. Combine duplicates. Skip water and plain salt/pepper "to taste". Nutrition and times are reasonable estimates, not lab values. Ignore any site navigation/ads/reviews in the text. If no recipe found, return {"t":"","i":[]}.
+${includeSteps ? "- s: ordered cooking steps, each a short plain sentence\n" : ""}Rules: realistic US package sizes. Whole items sold individually -> b "count", pb 1, pl "each". Garlic -> count in cloves, head ~10. Combine duplicates. Include water like any other ingredient (b "ml", pl "tap", pb 1000). Skip only plain salt/pepper "to taste". Nutrition and times are reasonable estimates, not lab values. Ignore any site navigation/ads/reviews in the text. If no recipe found, return {"t":"","i":[]}.
 
 RECIPE:
 ${recipeText}`;

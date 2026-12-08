@@ -216,3 +216,50 @@ test("what gets subtracted is the whole session, in one line per ingredient", ()
   assert.equal(items.find((i) => i.name.toLowerCase().startsWith("onion")).use_base, 4);
   assert.equal(items.find((i) => i.name === "chicken").use_base, 1000);
 });
+
+test("merged totals stay in the recipe's own units, not grams", () => {
+  const dishes = [
+    { title: "Pancakes", servings: 2, ingredients: [
+      { name: "flour", use_qty: 1.5, use_unit: "cups", use_base: 355, base_unit: "ml" },
+      { name: "milk", use_qty: 1, use_unit: "cup", use_base: 236.6, base_unit: "ml" },
+    ] },
+    { title: "Muffins", servings: 1, ingredients: [
+      { name: "flour", use_qty: 2, use_unit: "cup", use_base: 473, base_unit: "ml" },
+      { name: "milk", use_qty: 4, use_unit: "tbsp", use_base: 59, base_unit: "ml" },
+    ] },
+  ];
+  const m = mergeIngredients(dishes);
+  assert.equal(m.find((g) => g.name === "flour").amount, "5 cups");
+  // cup + tbsp don't add up as written, so the total converts — to cups, not ml.
+  assert.equal(m.find((g) => g.name === "milk").amount, "2 ¼ cups");
+});
+
+test("each dish keeps its own amount; only the session total adds them", () => {
+  const dishes = [
+    { title: "Pancakes", servings: 2, ingredients: [
+      { name: "flour", use_qty: 1, use_unit: "cup", use_base: 236.6, base_unit: "ml" } ] },
+    { title: "Muffins", servings: 1, ingredients: [
+      { name: "flour", use_qty: 2, use_unit: "cup", use_base: 473.2, base_unit: "ml" } ] },
+  ];
+  const flour = mergeIngredients(dishes)[0];
+  // Per dish, scaled only by that dish's own servings — not lumped onto one.
+  assert.deepEqual(flour.parts.map((p) => [p.title, p.qty, p.unit]),
+    [["Pancakes", 2, "cup"], ["Muffins", 2, "cup"]]);
+  assert.equal(flour.amount, "4 cup");
+  // The pantry is charged once for the real total, same as before.
+  assert.equal(cookItems(dishes)[0].use_base, 946.4);
+});
+
+test("water shows in the session list but is never taken from the pantry", () => {
+  const dishes = [{ title: "Rice", servings: 1, ingredients: [
+    { name: "rice", use_qty: 1, use_unit: "cup", use_base: 185, base_unit: "g" },
+    { name: "water", use_qty: 2, use_unit: "cup", use_base: 473, base_unit: "ml" },
+  ] }];
+  assert.ok(mergeIngredients(dishes).some((g) => g.name === "water"));
+  assert.deepEqual(cookItems(dishes).map((i) => i.name), ["rice"]);
+});
+
+test("water with no amount shows no fake '0'", () => {
+  const m = mergeIngredients([{ title: "Pasta", ingredients: [{ name: "water", use_qty: "", use_unit: "", use_base: 0, base_unit: "ml" }] }]);
+  assert.equal(m[0].amount, "");
+});

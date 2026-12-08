@@ -111,3 +111,12 @@ test("no price history at all estimates nothing rather than crashing", () => {
   assert.equal(est.total, 0);
   assert.deepEqual(est.unknown, ["eggs"]);
 });
+
+test("water never lands on the shopping list", async () => {
+  const { planShoppingList } = await import("../lib/shopping.js");
+  const list = planShoppingList([{ title: "Rice", ingredients: [
+    { name: "rice", use_base: 185, base_unit: "g", pkg_base: 900 },
+    { name: "boiling water", use_base: 473, base_unit: "ml", pkg_base: 1000 },
+  ] }], []);
+  assert.deepEqual(list.map((i) => i.name), ["rice"]);
+});

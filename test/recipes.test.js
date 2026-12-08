@@ -172,3 +172,27 @@ test("source keys keep query params that pick the page", () => {
   // order of params is not a difference
   assert.equal(recipeSourceKey("example.com/r?b=2&a=1"), recipeSourceKey("example.com/r?a=1&b=2"));
 });
+
+test("a recipe needing water still counts as makeable from the pantry", async () => {
+  const { recipeCoverage } = await import("../lib/recipes.js");
+  const r = { ingredients: [{ name: "rice", use_base: 185 }, { name: "water", use_base: 473 }] };
+  assert.deepEqual(recipeCoverage(r, [{ name: "rice", base: 900 }]), { have: 2, total: 2 });
+});
+
+test("water is rebuilt from a recipe's steps", async () => {
+  const { waterFromSteps } = await import("../lib/recipes.js");
+  const two = waterFromSteps(["Stir in 1 1/2 cups warm water.", "Add ½ cup more water if dry."]);
+  assert.equal(two.name, "water");
+  assert.equal(two.use_qty, 2);
+  assert.equal(two.use_unit, "cup");
+  assert.equal(two.use_base, 473);
+  // Mixed units add up, shown in cups.
+  assert.equal(waterFromSteps(["Add 1 cup water", "then 4 tbsp water"]).use_qty, 1.25);
+  // Used, but no amount given.
+  const some = waterFromSteps(["Bring a large pot of water to a boil."]);
+  assert.equal(some.use_qty, "");
+  assert.equal(some.use_base, 0);
+  // Not plain water.
+  for (const s of ["Add 1 cup coconut water", "Serve with watermelon", "Top with sparkling water", "Saute the onion"])
+    assert.equal(waterFromSteps([s]), null, s);
+});
