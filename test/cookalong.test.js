@@ -233,3 +233,19 @@ test("merged totals stay in the recipe's own units, not grams", () => {
   // cup + tbsp don't add up as written, so the total converts — to cups, not ml.
   assert.equal(m.find((g) => g.name === "milk").amount, "2 ¼ cups");
 });
+
+test("each dish keeps its own amount; only the session total adds them", () => {
+  const dishes = [
+    { title: "Pancakes", servings: 2, ingredients: [
+      { name: "flour", use_qty: 1, use_unit: "cup", use_base: 236.6, base_unit: "ml" } ] },
+    { title: "Muffins", servings: 1, ingredients: [
+      { name: "flour", use_qty: 2, use_unit: "cup", use_base: 473.2, base_unit: "ml" } ] },
+  ];
+  const flour = mergeIngredients(dishes)[0];
+  // Per dish, scaled only by that dish's own servings — not lumped onto one.
+  assert.deepEqual(flour.parts.map((p) => [p.title, p.qty, p.unit]),
+    [["Pancakes", 2, "cup"], ["Muffins", 2, "cup"]]);
+  assert.equal(flour.amount, "4 cup");
+  // The pantry is charged once for the real total, same as before.
+  assert.equal(cookItems(dishes)[0].use_base, 946.4);
+});

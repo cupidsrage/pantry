@@ -397,7 +397,7 @@
 <script type="module">
 // Logic the server runs too — one copy, imported by both, so the "can make"
 // badge and the stock math can't drift apart. See lib/units.js.
-import { UNITS, unitByKey, showBase, showUS, pkgsFromBase, norm, niceQty } from "/lib/units.js";
+import { UNITS, unitByKey, showUS, pkgsFromBase, norm, niceQty } from "/lib/units.js";
 import { STORAGE_STATES } from "/lib/expiry.js";
 import { groupBatches } from "/lib/pantry.js";
 import { recipeCoverage as coverageOf, recipeSoonestExpiry as soonestExpiryOf, recipeMatch, findDuplicateRecipe } from "/lib/recipes.js";
@@ -477,11 +477,11 @@ function useBaseAmount(g, u) {
   return +(amt * useFactor(g, u.unit)).toFixed(2);
 }
 function pantryUseHint(g, u) {
-  const have = `In stock: ${showBase(g.base, g.base_unit)}`;
+  const have = `In stock: ${showUS(g.base, g.base_unit)}`;
   const useBase = useBaseAmount(g, u);
   if (!useBase) return have;
   if (useBase > g.base + 0.01) return `${have} — that's more than you have`;
-  return `${have} → ${showBase(+(g.base - useBase).toFixed(2), g.base_unit)} left`;
+  return `${have} → ${showUS(+(g.base - useBase).toFixed(2), g.base_unit)} left`;
 }
 
 // ---------- meal plan ----------
@@ -1380,7 +1380,7 @@ function recipeView() {
           style="width:60px;border:1px solid var(--border);border-radius:6px;padding:5px 4px;font-size:13px" />
         <button class="ic del" data-edel="${i}" title="remove" style="flex:none">🗑</button>
       </div>
-      ${have ? `<div class="meta" style="padding:0 12px 4px 40px;color:var(--accent-ink)">have ${showBase(haveBase, have.base_unit)} in stock</div>` : ""}`;
+      ${have ? `<div class="meta" style="padding:0 12px 4px 40px;color:var(--accent-ink)">have ${showUS(haveBase, have.base_unit)} in stock</div>` : ""}`;
     });
     html += `<div style="padding:8px 12px">
       <button class="btn" id="addIng" style="width:auto;padding:6px 12px;font-size:13px;background:var(--border);color:var(--chip-ink)">+ Add ingredient</button>
@@ -1626,7 +1626,7 @@ function recipeDetailView() {
             else if (haveBase > 0) {                            // partial
               dot = "var(--warn-ink)";
               const pct = Math.round((haveBase / needBase) * 100);
-              note = `<span style="color:var(--warn-ink);font-size:12px;margin-left:6px">partial · have ${showBase(haveBase, i.base_unit)} of ${showBase(needBase, i.base_unit)} (${pct}%)</span>`;
+              note = `<span style="color:var(--warn-ink);font-size:12px;margin-left:6px">partial · have ${showUS(haveBase, i.base_unit)} of ${showUS(needBase, i.base_unit)} (${pct}%)</span>`;
             } else {                                            // none
               dot = "var(--muted-2)";
               note = `<span style="color:var(--muted-2);font-size:12px;margin-left:6px">need</span>`;
@@ -2829,7 +2829,7 @@ function pantryView() {
     return `<div class="row"${useOpen ? ` style="margin-bottom:0;border-bottom-left-radius:0;border-bottom-right-radius:0"` : ""}>
       <span style="flex:1">
         <span class="name">${esc(g.name)}</span><br>
-        <span class="meta">${showBase(g.base, g.base_unit)} · ≈${pk.toFixed(1)} ${esc(g.pkg_label)}${pk === 1 ? "" : "s"}${batchNote}</span>
+        <span class="meta">${showUS(g.base, g.base_unit)} · ≈${pk.toFixed(1)} ${esc(g.pkg_label)}${pk === 1 ? "" : "s"}${batchNote}</span>
         ${exp ? `<br><span class="meta" style="color:${toneColor};font-weight:600">${exp.text}${g.batches.length > 1 ? " (oldest)" : ""}</span>` : ""}
       </span>
       ${storageSel}
@@ -3460,7 +3460,7 @@ function wire() {
   document.querySelectorAll("[data-pgroupdel]").forEach(b => b.onclick = async () => {
     const name = b.dataset.pgroupdel;
     const g = groupedPantry().find(x => norm(x.name) === norm(name));
-    if (g && !confirm(`Remove all ${showBase(g.base, g.base_unit)} of ${g.name}? Use "− amt" to take out part of it instead.`)) return;
+    if (g && !confirm(`Remove all ${showUS(g.base, g.base_unit)} of ${g.name}? Use "− amt" to take out part of it instead.`)) return;
     const ids = pantry.filter(x => norm(x.name) === norm(name)).map(x => x.id);
     for (const id of ids) await api(`/pantry/${id}`, { method: "DELETE" });
     if (pantryUse && norm(pantryUse.name) === norm(name)) pantryUse = null;
@@ -3486,7 +3486,7 @@ async function applyPantryUse() {
   if (!(amt > 0)) { err = "Enter an amount greater than 0."; render(); return; }
   const useBase = useBaseAmount(g, u);
   if (useBase > g.base + 0.01) {
-    err = `You only have ${showBase(g.base, g.base_unit)} of ${g.name} — remove less, or use 🗑 to clear it out.`;
+    err = `You only have ${showUS(g.base, g.base_unit)} of ${g.name} — remove less, or use 🗑 to clear it out.`;
     render(); return;
   }
   err = "";
