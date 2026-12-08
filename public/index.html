@@ -397,7 +397,7 @@
 <script type="module">
 // Logic the server runs too — one copy, imported by both, so the "can make"
 // badge and the stock math can't drift apart. See lib/units.js.
-import { UNITS, unitByKey, showUS, pkgsFromBase, norm, niceQty } from "/lib/units.js";
+import { UNITS, unitByKey, showUS, pkgsFromBase, norm, niceQty, isTapWater } from "/lib/units.js";
 import { STORAGE_STATES } from "/lib/expiry.js";
 import { groupBatches } from "/lib/pantry.js";
 import { recipeCoverage as coverageOf, recipeSoonestExpiry as soonestExpiryOf, recipeMatch, findDuplicateRecipe } from "/lib/recipes.js";
@@ -1621,7 +1621,8 @@ function recipeDetailView() {
             const needBase = (i.use_base || 0) * servings;
             const haveBase = pantry.filter(x => norm(x.name) === norm(i.name)).reduce((s, x) => s + x.base, 0);
             let dot, note = "";
-            if (needBase <= 0) { dot = "var(--border-strong)"; }            // no tracked requirement
+            if (isTapWater(i.name)) { dot = "var(--accent-ink)"; note = `<span style="color:var(--accent-ink);font-size:12px;margin-left:6px">✓ tap</span>`; }
+            else if (needBase <= 0) { dot = "var(--border-strong)"; }            // no tracked requirement
             else if (haveBase >= needBase) { dot = "var(--accent-ink)"; note = `<span style="color:var(--accent-ink);font-size:12px;margin-left:6px">✓ have</span>`; }
             else if (haveBase > 0) {                            // partial
               dot = "var(--warn-ink)";
@@ -2493,7 +2494,8 @@ function cookPrepPanel() {
   const merged = mergeIngredients(c.dishes.map(d => ({ title: d.title, servings: d.servings, ingredients: d.ingredients })));
   if (!merged.length) return "";
   const haveOf = name => pantry.filter(x => norm(x.name) === norm(name)).reduce((s, x) => s + x.base, 0);
-  const short = merged.filter(g => g.use_base > 0 && haveOf(g.name) + 0.01 < g.use_base);
+  const isShortOf = g => !isTapWater(g.name) && g.use_base > 0 && haveOf(g.name) + 0.01 < g.use_base;
+  const short = merged.filter(isShortOf);
   const shared = merged.filter(g => g.parts.length > 1);
 
   return `
@@ -2508,7 +2510,7 @@ function cookPrepPanel() {
         : ""}
       ${c.prepOpen ? merged.map(g => {
         const have = haveOf(g.name);
-        const isShort = g.use_base > 0 && have + 0.01 < g.use_base;
+        const isShort = isShortOf(g);
         return `<div style="display:flex;gap:10px;padding:4px 0;font-size:14px;align-items:baseline">
           <span style="flex:none;min-width:84px;text-align:right;color:var(--sky-ink);font-weight:600">${esc(g.amount)}</span>
           <span style="flex:1">${esc(g.name)}
@@ -3786,6 +3788,7 @@ async function addToList(items, ignoreStock = false) {
     let added = 0, skipped = [];
     const ops = [];
     for (const p of items) {
+      if (isTapWater(p.name)) continue;                 // comes from the tap
       const useBase = Number(p.use_base) || 0;
       const pkgBase = Number(p.pkg_base) || 1;
       const haveBase = pantry.filter(x => norm(x.name) === norm(p.name)).reduce((s, x) => s + x.base, 0);

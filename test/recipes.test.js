@@ -172,3 +172,9 @@ test("source keys keep query params that pick the page", () => {
   // order of params is not a difference
   assert.equal(recipeSourceKey("example.com/r?b=2&a=1"), recipeSourceKey("example.com/r?a=1&b=2"));
 });
+
+test("a recipe needing water still counts as makeable from the pantry", async () => {
+  const { recipeCoverage } = await import("../lib/recipes.js");
+  const r = { ingredients: [{ name: "rice", use_base: 185 }, { name: "water", use_base: 473 }] };
+  assert.deepEqual(recipeCoverage(r, [{ name: "rice", base: 900 }]), { have: 2, total: 2 });
+});

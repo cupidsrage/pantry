@@ -85,3 +85,11 @@ test("showUS speaks cups, spoons, pounds and ounces", async () => {
   assert.equal(showUS(227, "g"), "8 oz");
   assert.equal(showUS(3, "count"), "3");
 });
+
+test("plain water is tap water; bought waters are groceries", async () => {
+  const { isTapWater } = await import("../lib/units.js");
+  for (const n of ["water", "Water", "warm water", "boiling water", "ice water", "cold tap water", "room temperature water"])
+    assert.ok(isTapWater(n), n);
+  for (const n of ["coconut water", "sparkling water", "rose water", "watermelon", "water chestnut"])
+    assert.ok(!isTapWater(n), n);
+});

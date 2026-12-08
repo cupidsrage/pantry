@@ -7,7 +7,7 @@ import { readFileSync, existsSync, mkdirSync, writeFileSync, renameSync } from "
 
 // Logic shared with the browser — see lib/units.js. Served at /lib below so the
 // front end runs the exact same code rather than a second copy of the rules.
-import { norm } from "./lib/units.js";
+import { norm, isTapWater } from "./lib/units.js";
 import { planConsumption } from "./lib/pantry.js";
 import { expiryLabel } from "./lib/expiry.js";
 import { summarizeSpend } from "./lib/spend.js";
@@ -482,7 +482,7 @@ app.post("/api/list/sync", requireAuth, (req, res) => {
 app.post("/api/cook", requireAuth, (req, res) => {
   const items = req.body.items || []; // [{name, use_base}]
   const tx = db.transaction(() => {
-    for (const it of items) consumePantry(req.userId, it.name, it.use_base);
+    for (const it of items) if (!isTapWater(it.name)) consumePantry(req.userId, it.name, it.use_base);
   });
   tx();
   res.json({ ok: true });
@@ -719,7 +719,7 @@ Field meaning:
 - ub: q converted to b (1 tbsp flour=8 g; 2 cloves garlic=2 count; 1 lemon=1 count)
 - pl: what you buy ("5 lb bag","head","bunch","1 lb","stick","each")
 - pb: amount of b in ONE package (5 lb bag flour=2265; head garlic=10; bunch parsley=30; lemon=1; stick butter=113)
-${includeSteps ? "- s: ordered cooking steps, each a short plain sentence\n" : ""}Rules: realistic US package sizes. Whole items sold individually -> b "count", pb 1, pl "each". Garlic -> count in cloves, head ~10. Combine duplicates. Skip water and plain salt/pepper "to taste". Nutrition and times are reasonable estimates, not lab values. Ignore any site navigation/ads/reviews in the text. If no recipe found, return {"t":"","i":[]}.
+${includeSteps ? "- s: ordered cooking steps, each a short plain sentence\n" : ""}Rules: realistic US package sizes. Whole items sold individually -> b "count", pb 1, pl "each". Garlic -> count in cloves, head ~10. Combine duplicates. Include water like any other ingredient (b "ml", pl "tap", pb 1000). Skip only plain salt/pepper "to taste". Nutrition and times are reasonable estimates, not lab values. Ignore any site navigation/ads/reviews in the text. If no recipe found, return {"t":"","i":[]}.
 
 RECIPE:
 ${recipeText}`;

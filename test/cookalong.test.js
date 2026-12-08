@@ -249,3 +249,12 @@ test("each dish keeps its own amount; only the session total adds them", () => {
   // The pantry is charged once for the real total, same as before.
   assert.equal(cookItems(dishes)[0].use_base, 946.4);
 });
+
+test("water shows in the session list but is never taken from the pantry", () => {
+  const dishes = [{ title: "Rice", servings: 1, ingredients: [
+    { name: "rice", use_qty: 1, use_unit: "cup", use_base: 185, base_unit: "g" },
+    { name: "water", use_qty: 2, use_unit: "cup", use_base: 473, base_unit: "ml" },
+  ] }];
+  assert.ok(mergeIngredients(dishes).some((g) => g.name === "water"));
+  assert.deepEqual(cookItems(dishes).map((i) => i.name), ["rice"]);
+});
