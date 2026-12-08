@@ -216,3 +216,20 @@ test("what gets subtracted is the whole session, in one line per ingredient", ()
   assert.equal(items.find((i) => i.name.toLowerCase().startsWith("onion")).use_base, 4);
   assert.equal(items.find((i) => i.name === "chicken").use_base, 1000);
 });
+
+test("merged totals stay in the recipe's own units, not grams", () => {
+  const dishes = [
+    { title: "Pancakes", servings: 2, ingredients: [
+      { name: "flour", use_qty: 1.5, use_unit: "cups", use_base: 355, base_unit: "ml" },
+      { name: "milk", use_qty: 1, use_unit: "cup", use_base: 236.6, base_unit: "ml" },
+    ] },
+    { title: "Muffins", servings: 1, ingredients: [
+      { name: "flour", use_qty: 2, use_unit: "cup", use_base: 473, base_unit: "ml" },
+      { name: "milk", use_qty: 4, use_unit: "tbsp", use_base: 59, base_unit: "ml" },
+    ] },
+  ];
+  const m = mergeIngredients(dishes);
+  assert.equal(m.find((g) => g.name === "flour").amount, "5 cups");
+  // cup + tbsp don't add up as written, so the total converts — to cups, not ml.
+  assert.equal(m.find((g) => g.name === "milk").amount, "2 ¼ cups");
+});

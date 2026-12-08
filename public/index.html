@@ -397,7 +397,7 @@
 <script type="module">
 // Logic the server runs too — one copy, imported by both, so the "can make"
 // badge and the stock math can't drift apart. See lib/units.js.
-import { UNITS, unitByKey, showBase, pkgsFromBase, norm, niceQty } from "/lib/units.js";
+import { UNITS, unitByKey, showBase, showUS, pkgsFromBase, norm, niceQty } from "/lib/units.js";
 import { STORAGE_STATES } from "/lib/expiry.js";
 import { groupBatches } from "/lib/pantry.js";
 import { recipeCoverage as coverageOf, recipeSoonestExpiry as soonestExpiryOf, recipeMatch, findDuplicateRecipe } from "/lib/recipes.js";
@@ -2516,7 +2516,7 @@ function cookPrepPanel() {
               ? `<span class="meta" style="margin-left:6px">${g.parts.map(pt =>
                   `${niceQty(pt.qty)}${pt.unit && pt.unit !== "count" ? ` ${esc(pt.unit)}` : ""} for ${esc(pt.title)}`).join(" + ")}</span>`
               : ""}
-            ${isShort ? `<span style="color:var(--warn-ink);font-size:12px;margin-left:6px">short ${esc(showBase(+(g.use_base - have).toFixed(2), g.base_unit))}</span>` : ""}
+            ${isShort ? `<span style="color:var(--warn-ink);font-size:12px;margin-left:6px">short ${esc(showUS(+(g.use_base - have).toFixed(2), g.base_unit))}</span>` : ""}
           </span>
         </div>`;
       }).join("") : ""}
