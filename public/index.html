@@ -668,7 +668,8 @@ async function applyPlan() {
     }}));
     if (r.error) throw new Error(r.error);
     planner = null;
-    planDone = { listItems: r.listItems || 0 };
+    const n = r.listItems || 0;
+    planDone = { listItems: n, title: `Week saved${n ? ` — ${n} item${n === 1 ? "" : "s"} added to your list` : ""}` };
     // The server wrote the list; fetch it so the List tab (and the Walmart
     // cart) has this week's items the moment you get there.
     await refresh();
@@ -677,6 +678,32 @@ async function applyPlan() {
     planner.error = e && e.message ? e.message : "Couldn't save the plan.";
     planner.busy = false; render();
   }
+}
+
+// Put the shown week's groceries on the list. The server does the sums — it
+// owns the plan, the pantry and the list — and tops the list up rather than
+// adding to it, so pressing this again after planning one more meal is safe.
+async function shopWeek() {
+  planShopBusy = true; err = ""; render();
+  try {
+    await flushList(); // list changes still waiting on this phone go first
+    const r = await api("/plan/shop", J({ m: "POST", b: { weekStart: ymd(planWeekStart), from: ymd(new Date()) } }));
+    if (r.error) throw new Error(r.error);
+    const changed = r.added + r.raised;
+    const bits = [];
+    if (r.added) bits.push(`${r.added} item${r.added === 1 ? "" : "s"} added to your list`);
+    if (r.raised) bits.push(`${r.raised} topped up`);
+    planDone = {
+      listItems: changed + r.covered, // anything on the list is worth offering the cart for
+      title: changed ? bits.join(", ") + (r.covered ? ` · ${r.covered} already on it` : "")
+        : r.covered ? "Nothing to add — your list already has everything these meals need"
+        : "Nothing to buy — the pantry covers these meals",
+    };
+    await refresh();
+  } catch (e) {
+    planDone = { error: true, listItems: 0, title: e instanceof TypeError ? "Couldn't reach the server — try again when you have signal." : e.message };
+  }
+  planShopBusy = false; render();
 }
 
 function plannerForm() {
@@ -910,10 +937,16 @@ function planView() {
   if (saved.length >= 3 && !planner)
     html += `<button class="btn btn-sky" id="planOpen" style="margin-bottom:12px">${G("🦇 Summon my week", "✨ Plan my week", "🎄 Plan the feasts")}</button>`;
   html += plannerPanel();
+  // A week planned by hand (or changed since) has groceries too. Only the
+  // nights still to come count: earlier ones are cooked and off the pantry.
+  const toCook = meals.filter(m => m.recipe && m.kind !== "leftover" && m.date >= todayY && m.date >= ymd(ws) && m.date <= ymd(we)).length;
+  if (toCook && !planner)
+    html += `<button class="btn btn-green" id="planShop" ${planShopBusy ? "disabled" : ""} style="margin-bottom:12px">
+      ${planShopBusy ? "Working it out…" : `🛒 Add ${toCook === 1 ? "this meal's" : `these ${toCook} meals'`} groceries to my list`}</button>`;
   if (planDone)
     html += `<div class="parsed" style="margin-bottom:12px"><div style="padding:12px">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
-        <span style="font-size:14px;font-weight:600">✓ Week saved${planDone.listItems ? ` — ${planDone.listItems} item${planDone.listItems === 1 ? "" : "s"} added to your list` : ""}</span>
+        <span style="font-size:14px;font-weight:600${planDone.error ? ";color:var(--danger-ink)" : ""}">${planDone.error ? "" : "✓ "}${esc(planDone.title)}</span>
         <button class="ic" id="planDoneClose" aria-label="Dismiss">✕</button>
       </div>
       ${planDone.listItems ? `<button class="btn btn-sky" id="planToCart" style="margin-top:10px">${prefs.walmartLinks ? "🛒 Put them in my Walmart cart" : "See the list"}</button>` : ""}
@@ -1002,7 +1035,8 @@ let shopping = false;         // the Walmart cart panel on the list is open
 let walmart = [];             // "the one we buy": [{ key, name, item_id, title }] — see lib/walmart.js
 let wmEdit = null;            // { id, error, busy }: the list row whose paste-a-link box is open
 let cartSent = false;         // the cart link was just opened: ask whether it worked
-let planDone = null;          // { listItems }: a week was just saved — offer the next step
+let planDone = null;          // { title, listItems }: groceries just went on the list — offer the next step
+let planShopBusy = false;     // "add this week's groceries" is running
 let recipeMode = "import";  // "import" (link/paste), "manual", or "photo"
 let manualName = "", manualIngredients = "", manualDirections = "";
 let parsedDirty = false;      // ingredient list was hand-edited since parse
@@ -2576,7 +2610,7 @@ function listRowHtml(it) {
           ? `<a class="btn btn-sky" href="${productUrl(pick.item_id)}" target="_blank" rel="noreferrer" style="${small};text-decoration:none">↗ ${esc(wmTitle(pick))}</a>
              <button class="btn btn-dark" data-wmedit="${id}" style="${small}">Change</button>`
           : `<a class="btn btn-sky" href="${wm(it.name)}" target="_blank" rel="noreferrer" style="${small};text-decoration:none">↗ Find on Walmart</a>
-             <button class="btn btn-dark" data-wmpaste="${id}" style="${small}">📋 Paste its link</button>`}
+             <button class="btn btn-dark" data-wmpaste="${id}" style="${small}">📋 Paste from Walmart</button>`}
         <button class="btn btn-dark" data-ldel="${id}" style="${small};color:var(--danger-ink)">🗑 Remove</button>
       </div>
       ${prefs.walmartLinks ? wmEditor(it, "flex-basis:100%") : ""}
@@ -2636,12 +2670,12 @@ function wmEditor(it, style = "") {
   const id = esc(String(it.id));
   const pick = productFor(it.name, walmart);
   return `<div data-wmbox style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;${style}">
-      <input data-wminput placeholder="Paste the product's Walmart link" autocomplete="off" autocapitalize="off" spellcheck="false"
-        style="flex:1 1 180px;min-width:0;border:1px solid var(--border-strong);border-radius:8px;padding:8px;font-size:14px" />
+      <textarea data-wminput data-wmfor="${id}" rows="2" placeholder="Paste what Walmart copied — message and all" autocomplete="off" autocapitalize="off" spellcheck="false"
+        style="flex:1 1 180px;min-width:0;border:1px solid var(--border-strong);border-radius:8px;padding:8px;font-size:14px;width:auto;height:58px"></textarea>
       <button class="btn btn-dark" data-wmsave="${id}" ${wmEdit.busy ? "disabled" : ""} style="width:auto;padding:8px 14px;font-size:13px">${wmEdit.busy ? "Saving…" : "Save"}</button>
       ${pick ? `<button class="btn btn-dark" data-wmunlink="${id}" style="width:auto;padding:8px 12px;font-size:13px;color:var(--danger-ink)">Forget</button>` : ""}
       <button class="ic" data-wmcancel aria-label="Close">✕</button>
-      <span class="meta" style="flex-basis:100%">On Walmart, open the exact one you buy → Share → Copy link. It's remembered for “${esc(it.name)}” from now on.</span>
+      <span class="meta" style="flex-basis:100%">On Walmart, open the exact one you buy → Share → Copy, then paste here. Paste all of it — any message that comes with the link is ignored. It's remembered for “${esc(it.name)}” from now on.</span>
       ${wmEdit.error ? `<span class="err" style="flex-basis:100%;margin-top:0">${esc(wmEdit.error)}</span>` : ""}
     </div>`;
 }
@@ -2681,13 +2715,13 @@ function shopView() {
   if (missing.length) {
     html += `<div style="padding:10px 12px;background:var(--bg);border-top:1px solid var(--surface-2)">
       <div class="meta" style="font-weight:600;letter-spacing:.04em">NOT PICKED YET · ${missing.length}</div>
-      <div class="meta" style="margin-top:3px">Find the one you buy, copy its link, and paste it here — once. After that it goes in the cart on its own.</div></div>`;
+      <div class="meta" style="margin-top:3px">Find the one you buy, then Share → Copy, and tap Paste here — once. The message Walmart puts with the link doesn't matter. After that it goes in the cart on its own.</div></div>`;
     missing.forEach(it => {
       const id = esc(String(it.id));
       html += `<div class="pitem" style="flex-wrap:wrap;gap:8px">
         <span style="flex:1 1 100%;min-width:0"><span class="name">${esc(it.name)}</span> <span class="meta">${it.packages} × ${esc(it.pkg_label)}</span></span>
         <a class="btn btn-sky" style="width:auto;padding:6px 12px;font-size:13px;text-decoration:none" href="${wm(it.name)}" target="_blank" rel="noreferrer">Find ↗</a>
-        <button class="btn btn-dark" data-wmpaste="${id}" style="width:auto;padding:6px 12px;font-size:13px">📋 Paste link</button>
+        <button class="btn btn-dark" data-wmpaste="${id}" style="width:auto;padding:6px 12px;font-size:13px">📋 Paste</button>
         <button class="check" data-scheck="${id}" style="margin-left:auto" title="Got it another way — tick it off" aria-label="Tick off ${esc(it.name)}">✓</button>
       </div>${wmEdit && wmEdit.id === String(it.id) ? `<div class="pitem" style="background:var(--bg)">${wmEditor(it, "flex:1")}</div>` : ""}`;
     });
@@ -3488,13 +3522,26 @@ function wire() {
     const it = listRow(b.dataset.wmsave); if (!it) return;
     savePick(it, b.closest("[data-wmbox]").querySelector("[data-wminput]").value);
   });
-  document.querySelectorAll("[data-wminput]").forEach(i => i.onkeydown = e => {
-    if (e.key === "Enter") i.closest("[data-wmbox]").querySelector("[data-wmsave]").click();
+  document.querySelectorAll("[data-wminput]").forEach(i => {
+    i.onkeydown = e => {
+      if (e.key !== "Enter") return;
+      e.preventDefault(); i.closest("[data-wmbox]").querySelector("[data-wmsave]").click();
+    };
+    // Pasting is the whole job, so a paste with a product link in it saves
+    // there and then. Anything else lands in the box to be looked at.
+    i.onpaste = e => {
+      const text = e.clipboardData ? e.clipboardData.getData("text") : "";
+      const it = listRow(i.dataset.wmfor);
+      if (!it || !text || readWalmartLink(text).error) return;
+      e.preventDefault();
+      savePick(it, text);
+    };
   });
   document.querySelectorAll("[data-wmunlink]").forEach(b => b.onclick = () => {
     const it = listRow(b.dataset.wmunlink); if (it) forgetPick(it);
   });
   document.querySelectorAll("[data-wmcancel]").forEach(b => b.onclick = () => { wmEdit = null; render(); });
+  const psh = $("#planShop"); if (psh) psh.onclick = shopWeek;
   const pdc = $("#planDoneClose"); if (pdc) pdc.onclick = () => { planDone = null; render(); };
   const ptc = $("#planToCart"); if (ptc) ptc.onclick = () => { shopping = prefs.walmartLinks; cartSent = false; goTab("list"); };
   document.querySelectorAll("[data-scheck]").forEach(b => b.onclick = () => {

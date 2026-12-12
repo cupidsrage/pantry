@@ -84,6 +84,20 @@ This is the one feature that runs on Sonnet rather than Haiku — it's weighing
 expiry against variety against time against budget, which is reasoning rather
 than extraction. It runs about once a week, so the difference is negligible.
 
+A week you fill in yourself with **+ meal** gets the same shop. Once the week
+shown has a recipe still to cook, **🛒 Add these meals' groceries to my list**
+appears under the week's dates. It does the sums the proposal does — batches
+multiplied, leftover nights free, pantry stock taken off once for the whole
+week — and leaves out nights that have already gone by, since those are cooked
+and off the pantry.
+
+Both routes *top the list up* rather than add to it: a line that already covers
+what the week needs is left alone, one that falls short is raised by the
+difference. So pressing the button again after planning one more meal brings
+only the new shortfall, and accepting a second proposal doesn't double the shop
+(`topUpList()` in `lib/shopping.js`). The cost of that rule: milk you'd already
+jotted down for something else counts towards the week's milk.
+
 ## Cook once, eat twice
 
 A pot of chilli that feeds four is barely more work than one that feeds two, and
@@ -125,8 +139,9 @@ product for go in with one button — **Put 12 items in my Walmart cart** — wh
 opens Walmart (the site, or the app if your phone hands the link to it) with
 them already in the cart, at the quantities on the list. You sign in there and
 choose pickup or delivery as usual. Items you haven't picked a product for yet
-each get **Find ↗**, which opens a Walmart search, and **📋 Paste link**: open
-the exact one you buy, Share → Copy link, come back and tap Paste. That choice
+each get **Find ↗**, which opens a Walmart search, and **📋 Paste**: open
+the exact one you buy, Share → Copy, come back and tap Paste. Whatever message
+the Walmart app puts round the link is ignored — paste all of it. That choice
 is remembered for that item from then on, on every phone signed in to the
 account, so the first week is mostly picking and the weeks after are one tap.
 Accepting a plan on the **Plan** tab offers the same button straight away.

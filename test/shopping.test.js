@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { planShoppingList, estimateListCost } from "../lib/shopping.js";
+import { planShoppingList, estimateListCost, topUpList } from "../lib/shopping.js";
 
 const ing = (name, use_base, over = {}) =>
   ({ name, use_base, base_unit: "g", pkg_label: "500 g pack", pkg_base: 500, ...over });
@@ -119,4 +119,43 @@ test("water never lands on the shopping list", async () => {
     { name: "boiling water", use_base: 473, base_unit: "ml", pkg_base: 1000 },
   ] }], []);
   assert.deepEqual(list.map((i) => i.name), ["rice"]);
+});
+
+// ---- topping a list up ----
+const need = (name, packages) => ({ name, packages, base_unit: "g", pkg_label: "500 g pack", pkg_base: 500 });
+const line = (id, name, packages, checked = 0) => ({ id, name, packages, checked });
+
+test("what isn't on the list is added, in full", () => {
+  const r = topUpList([], [need("chicken breast", 2)]);
+  assert.deepEqual(r.add.map((i) => [i.name, i.packages]), [["chicken breast", 2]]);
+  assert.deepEqual(r.raise, []);
+  assert.equal(r.covered, 0);
+});
+
+test("a line that already covers the need is left alone", () => {
+  const r = topUpList([line(1, "Chicken breasts", 3)], [need("chicken breast", 2)]);
+  assert.deepEqual(r, { add: [], raise: [], covered: 1 });
+});
+
+test("a line that falls short is raised to the need, not added to", () => {
+  const r = topUpList([line(7, "onion", 1)], [need("onions", 3)]);
+  assert.deepEqual(r.raise, [{ id: 7, packages: 3 }]);
+  assert.deepEqual(r.add, []);
+});
+
+test("doing it twice changes nothing the second time", () => {
+  const needed = [need("chicken breast", 2), need("onion", 3)];
+  let list = [line(1, "onion", 1)];
+  const first = topUpList(list, needed);
+  list = [...list.map((l) => ({ ...l, packages: (first.raise.find((r) => r.id === l.id) || l).packages })),
+    ...first.add.map((a, i) => line(10 + i, a.name, a.packages))];
+  assert.deepEqual(topUpList(list, needed), { add: [], raise: [], covered: 2 });
+});
+
+test("a ticked line counts as coming home; any shortfall goes on a new line", () => {
+  const ticked = [line(1, "milk", 1, 1)];
+  assert.equal(topUpList(ticked, [need("milk", 1)]).covered, 1);
+  const r = topUpList(ticked, [need("milk", 3)]);
+  assert.deepEqual(r.raise, [], "the ticked line is left as it was bought");
+  assert.deepEqual(r.add.map((i) => [i.name, i.packages]), [["milk", 2]]);
 });
