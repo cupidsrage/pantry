@@ -13,7 +13,7 @@ import { expiryLabel } from "./lib/expiry.js";
 import { summarizeSpend } from "./lib/spend.js";
 import { eatAtMs, mealTimes, thawAtMs, isDue, localDay, REMINDER_WINDOW_MS } from "./lib/schedule.js";
 import { weekDates, normalizeProposal, summarizePlan, cookedRecipes, batchSize } from "./lib/planner.js";
-import { planShoppingList, estimateListCost } from "./lib/shopping.js";
+import { planShoppingList, estimateListCost, topUpList } from "./lib/shopping.js";
 import { findDuplicateRecipe, waterFromSteps } from "./lib/recipes.js";
 import { expiryDigest, DIGEST_HOUR } from "./lib/waste.js";
 import { readBackup, planRestore, describeRestore, BACKUP_VERSION } from "./lib/backup.js";
@@ -1597,23 +1597,50 @@ app.post("/api/plan/apply", requireAuth, (req, res) => {
 
     if (!addToList) return { added: 0 };
     const pantry = db.prepare("SELECT * FROM pantry WHERE user_id=?").all(req.userId);
-    let added = 0;
-    for (const item of planShoppingList(cookedRecipes(meals, recipes), pantry)) {
-      // Merge into an existing line rather than making a second one.
-      const existing = db.prepare("SELECT * FROM list WHERE user_id=?").all(req.userId)
-        .find((l) => norm(l.name) === norm(item.name));
-      if (existing) {
-        db.prepare("UPDATE list SET packages=? WHERE id=?").run(existing.packages + item.packages, existing.id);
-      } else {
-        db.prepare("INSERT INTO list (name,packages,base_unit,pkg_label,pkg_base,checked,user_id) VALUES (?,?,?,?,?,0,?)")
-          .run(item.name, item.packages, item.base_unit, item.pkg_label, item.pkg_base, req.userId);
-      }
-      added++;
-    }
-    return { added };
+    const r = putOnList(req.userId, planShoppingList(cookedRecipes(meals, recipes), pantry));
+    return { added: r.added + r.raised };
   })();
 
   res.json({ ok: true, saved: meals.length, listItems: result.added });
+});
+
+// Make sure the list has what these meals need. It tops up rather than adds
+// (see topUpList), so doing it twice changes nothing the second time. Call it
+// inside a transaction.
+function putOnList(userId, needed) {
+  const list = db.prepare("SELECT * FROM list WHERE user_id=?").all(userId);
+  const { add, raise, covered } = topUpList(list, needed);
+  for (const r of raise) db.prepare("UPDATE list SET packages=? WHERE id=? AND user_id=?").run(r.packages, r.id, userId);
+  for (const item of add)
+    db.prepare("INSERT INTO list (name,packages,base_unit,pkg_label,pkg_base,checked,user_id) VALUES (?,?,?,?,?,0,?)")
+      .run(item.name, item.packages, item.base_unit, item.pkg_label, item.pkg_base, userId);
+  return { added: add.length, raised: raise.length, covered };
+}
+
+// The groceries for a week that's already on the Plan tab — one planned by
+// hand, or changed since it was accepted. Same sums as accepting a proposal:
+// every cook night's ingredients, batches multiplied, leftover nights free,
+// pantry stock taken off once for the whole week.
+//
+// `from` is the phone's own today. Nights before it are left out: they've been
+// cooked, and what they used has already come off the pantry.
+app.post("/api/plan/shop", requireAuth, (req, res) => {
+  const days = weekDates(String(req.body.weekStart || "").slice(0, 10));
+  if (!days.length) return res.status(400).json({ error: "a valid weekStart is required" });
+  const today = String(req.body.from || "");
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(today) && today > days[0] ? today : days[0];
+
+  const meals = db.prepare("SELECT * FROM meal_plan WHERE user_id=? AND date>=? AND date<=? ORDER BY date")
+    .all(req.userId, from, days[6]);
+  const recipes = db.prepare("SELECT id,title,ingredients FROM recipes WHERE user_id=?").all(req.userId)
+    .map((r) => ({ ...r, ingredients: JSON.parse(r.ingredients || "[]") }));
+  const cooking = cookedRecipes(meals, recipes);
+  if (!cooking.length) return res.status(422).json({ error: "No recipes planned for the rest of this week yet." });
+
+  const pantry = db.prepare("SELECT * FROM pantry WHERE user_id=?").all(req.userId);
+  const needed = planShoppingList(cooking, pantry);
+  const result = db.transaction(() => putOnList(req.userId, needed))();
+  res.json({ ok: true, meals: cooking.length, ...result });
 });
 
 // ---------- web push ----------

@@ -668,7 +668,8 @@ async function applyPlan() {
     }}));
     if (r.error) throw new Error(r.error);
     planner = null;
-    planDone = { listItems: r.listItems || 0 };
+    const n = r.listItems || 0;
+    planDone = { listItems: n, title: `Week saved${n ? ` — ${n} item${n === 1 ? "" : "s"} added to your list` : ""}` };
     // The server wrote the list; fetch it so the List tab (and the Walmart
     // cart) has this week's items the moment you get there.
     await refresh();
@@ -677,6 +678,32 @@ async function applyPlan() {
     planner.error = e && e.message ? e.message : "Couldn't save the plan.";
     planner.busy = false; render();
   }
+}
+
+// Put the shown week's groceries on the list. The server does the sums — it
+// owns the plan, the pantry and the list — and tops the list up rather than
+// adding to it, so pressing this again after planning one more meal is safe.
+async function shopWeek() {
+  planShopBusy = true; err = ""; render();
+  try {
+    await flushList(); // list changes still waiting on this phone go first
+    const r = await api("/plan/shop", J({ m: "POST", b: { weekStart: ymd(planWeekStart), from: ymd(new Date()) } }));
+    if (r.error) throw new Error(r.error);
+    const changed = r.added + r.raised;
+    const bits = [];
+    if (r.added) bits.push(`${r.added} item${r.added === 1 ? "" : "s"} added to your list`);
+    if (r.raised) bits.push(`${r.raised} topped up`);
+    planDone = {
+      listItems: changed + r.covered, // anything on the list is worth offering the cart for
+      title: changed ? bits.join(", ") + (r.covered ? ` · ${r.covered} already on it` : "")
+        : r.covered ? "Nothing to add — your list already has everything these meals need"
+        : "Nothing to buy — the pantry covers these meals",
+    };
+    await refresh();
+  } catch (e) {
+    planDone = { error: true, listItems: 0, title: e instanceof TypeError ? "Couldn't reach the server — try again when you have signal." : e.message };
+  }
+  planShopBusy = false; render();
 }
 
 function plannerForm() {
@@ -910,10 +937,16 @@ function planView() {
   if (saved.length >= 3 && !planner)
     html += `<button class="btn btn-sky" id="planOpen" style="margin-bottom:12px">${G("🦇 Summon my week", "✨ Plan my week", "🎄 Plan the feasts")}</button>`;
   html += plannerPanel();
+  // A week planned by hand (or changed since) has groceries too. Only the
+  // nights still to come count: earlier ones are cooked and off the pantry.
+  const toCook = meals.filter(m => m.recipe && m.kind !== "leftover" && m.date >= todayY && m.date >= ymd(ws) && m.date <= ymd(we)).length;
+  if (toCook && !planner)
+    html += `<button class="btn btn-green" id="planShop" ${planShopBusy ? "disabled" : ""} style="margin-bottom:12px">
+      ${planShopBusy ? "Working it out…" : `🛒 Add ${toCook === 1 ? "this meal's" : `these ${toCook} meals'`} groceries to my list`}</button>`;
   if (planDone)
     html += `<div class="parsed" style="margin-bottom:12px"><div style="padding:12px">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
-        <span style="font-size:14px;font-weight:600">✓ Week saved${planDone.listItems ? ` — ${planDone.listItems} item${planDone.listItems === 1 ? "" : "s"} added to your list` : ""}</span>
+        <span style="font-size:14px;font-weight:600${planDone.error ? ";color:var(--danger-ink)" : ""}">${planDone.error ? "" : "✓ "}${esc(planDone.title)}</span>
         <button class="ic" id="planDoneClose" aria-label="Dismiss">✕</button>
       </div>
       ${planDone.listItems ? `<button class="btn btn-sky" id="planToCart" style="margin-top:10px">${prefs.walmartLinks ? "🛒 Put them in my Walmart cart" : "See the list"}</button>` : ""}
@@ -1002,7 +1035,8 @@ let shopping = false;         // the Walmart cart panel on the list is open
 let walmart = [];             // "the one we buy": [{ key, name, item_id, title }] — see lib/walmart.js
 let wmEdit = null;            // { id, error, busy }: the list row whose paste-a-link box is open
 let cartSent = false;         // the cart link was just opened: ask whether it worked
-let planDone = null;          // { listItems }: a week was just saved — offer the next step
+let planDone = null;          // { title, listItems }: groceries just went on the list — offer the next step
+let planShopBusy = false;     // "add this week's groceries" is running
 let recipeMode = "import";  // "import" (link/paste), "manual", or "photo"
 let manualName = "", manualIngredients = "", manualDirections = "";
 let parsedDirty = false;      // ingredient list was hand-edited since parse
@@ -3495,6 +3529,7 @@ function wire() {
     const it = listRow(b.dataset.wmunlink); if (it) forgetPick(it);
   });
   document.querySelectorAll("[data-wmcancel]").forEach(b => b.onclick = () => { wmEdit = null; render(); });
+  const psh = $("#planShop"); if (psh) psh.onclick = shopWeek;
   const pdc = $("#planDoneClose"); if (pdc) pdc.onclick = () => { planDone = null; render(); };
   const ptc = $("#planToCart"); if (ptc) ptc.onclick = () => { shopping = prefs.walmartLinks; cartSent = false; goTab("list"); };
   document.querySelectorAll("[data-scheck]").forEach(b => b.onclick = () => {

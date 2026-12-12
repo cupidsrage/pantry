@@ -84,6 +84,20 @@ This is the one feature that runs on Sonnet rather than Haiku — it's weighing
 expiry against variety against time against budget, which is reasoning rather
 than extraction. It runs about once a week, so the difference is negligible.
 
+A week you fill in yourself with **+ meal** gets the same shop. Once the week
+shown has a recipe still to cook, **🛒 Add these meals' groceries to my list**
+appears under the week's dates. It does the sums the proposal does — batches
+multiplied, leftover nights free, pantry stock taken off once for the whole
+week — and leaves out nights that have already gone by, since those are cooked
+and off the pantry.
+
+Both routes *top the list up* rather than add to it: a line that already covers
+what the week needs is left alone, one that falls short is raised by the
+difference. So pressing the button again after planning one more meal brings
+only the new shortfall, and accepting a second proposal doesn't double the shop
+(`topUpList()` in `lib/shopping.js`). The cost of that rule: milk you'd already
+jotted down for something else counts towards the week's milk.
+
 ## Cook once, eat twice
 
 A pot of chilli that feeds four is barely more work than one that feeds two, and
