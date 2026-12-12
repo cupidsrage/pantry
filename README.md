@@ -34,7 +34,8 @@ boundaries, drawing down pantry batches oldest-first, matching item names,
 recipe coverage, spend aggregation, reminder timing, reading durations out of
 recipe steps, interleaving several recipes into one cooking schedule, deciding
 what's about to go off and what to cook with it, checking a leftover night
-against the pot it claims to come from, and merging a restored backup into an
+against the pot it claims to come from, reading a pasted Walmart address and
+building the cart link from it, and merging a restored backup into an
 account that isn't empty. All of
 it lives in `lib/`, which the server imports directly and the browser loads from
 `/lib`, so there is one copy of each rule rather than one per side. That matters
@@ -113,6 +114,50 @@ The rules live in `normalizeProposal()` and `cookedRecipes()` in
 `lib/planner.js`, so a hallucinated leftover night — one whose meal is never
 cooked, or is cooked afterwards, or was only ever a single portion — is dropped
 with a reason before it can become a row.
+
+## Straight into the Walmart cart
+
+Planning the week already ends with a grocery list. This is the last step: the
+list goes into your Walmart cart without retyping it.
+
+On the **List** tab, **🛒 Walmart cart** shows two groups. Items you've picked a
+product for go in with one button — **Put 12 items in my Walmart cart** — which
+opens Walmart (the site, or the app if your phone hands the link to it) with
+them already in the cart, at the quantities on the list. You sign in there and
+choose pickup or delivery as usual. Items you haven't picked a product for yet
+each get **Find ↗**, which opens a Walmart search, and **📋 Paste link**: open
+the exact one you buy, Share → Copy link, come back and tap Paste. That choice
+is remembered for that item from then on, on every phone signed in to the
+account, so the first week is mostly picking and the weeks after are one tap.
+Accepting a plan on the **Plan** tab offers the same button straight away.
+
+Afterwards it asks whether they landed, and ticks them off when you say yes.
+Each line also has its own ↗ that adds just that product, and ✎ to pick a
+different one.
+
+How it works, and what it doesn't do:
+
+- **It's only a link.** Walmart's add-to-cart address takes item numbers
+  (`…/sc/cart/addToCart?items=10450114_2,145051970`), and a product's page
+  address ends in its number. The app never sees your Walmart login, never
+  places an order, and needs no API key.
+- **Walmart can't be shown inside this app**, and nothing here drives a browser
+  for you. Walmart refuses to be embedded in another site, and a robot signing
+  in on a server would need your password and gets stopped by Walmart's bot
+  checks. The link runs in your own signed-in browser instead.
+- **Quantities are packages.** Two on the list is two of the product you picked,
+  whatever its size — adjust in the cart if the pack is bigger than the recipe
+  assumed.
+- **A product Walmart has stopped selling is reported to break the whole
+  link**, so a long list goes in parts of 20 and each line can be added on its
+  own to find the culprit.
+- A product is matched to a list item by name, the same way the pantry matches
+  names, so "tomatoes" finds the pick made for "tomato" but "cherry tomatoes"
+  is its own item with its own pick.
+
+The rules — reading a pasted address, building the link, splitting the list —
+are `lib/walmart.js`; the picks live in the `walmart_items` table and are part
+of the backup file. Turn the whole thing off under **Settings → Shopping list**.
 
 ## Cook together
 
@@ -312,7 +357,7 @@ look is stored on the server, so each phone/browser picks its own):
 - **Spacing** (comfortable/compact), **bigger buttons**, **reduce motion**,
   **ask before deleting**, **vibrate when ticking**.
 - **Shopping list** — group by store section, move ticked items to the bottom,
-  show Walmart links.
+  the Walmart cart.
 - **Account** — backup and restore, reset settings, log out.
 
 On the list, each row keeps the tick, the name (tap it to tick) and − / +;
