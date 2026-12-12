@@ -406,6 +406,7 @@ import { planCookAlong, mergeIngredients, cookItems } from "/lib/cookalong.js";
 import { expiryDigest } from "/lib/waste.js";
 import { applyOps, cleanOps, newRef, pendingChanges } from "/lib/offline.js";
 import { SECTIONS, groupBySection, sectionOf } from "/lib/aisles.js";
+import { readWalmartLink, planCart, productFor, cartUrl, productUrl } from "/lib/walmart.js";
 import { speakable, chunks, rankVoices, scoreVoice, voiceLabel } from "/lib/speech.js";
 import { TABS, ACCENTS, TEXT_SIZES, normalizePrefs, defaultPrefs, visibleTabs, effectiveTheme, accentColors, moveTab, toggleTab, withTheme, isHolidaySeason, tabLabel, tabIcon } from "/lib/prefs.js";
 
@@ -667,6 +668,10 @@ async function applyPlan() {
     }}));
     if (r.error) throw new Error(r.error);
     planner = null;
+    planDone = { listItems: r.listItems || 0 };
+    // The server wrote the list; fetch it so the List tab (and the Walmart
+    // cart) has this week's items the moment you get there.
+    await refresh();
     await loadMeals();
   } catch (e) {
     planner.error = e && e.message ? e.message : "Couldn't save the plan.";
@@ -905,6 +910,14 @@ function planView() {
   if (saved.length >= 3 && !planner)
     html += `<button class="btn btn-sky" id="planOpen" style="margin-bottom:12px">${G("🦇 Summon my week", "✨ Plan my week", "🎄 Plan the feasts")}</button>`;
   html += plannerPanel();
+  if (planDone)
+    html += `<div class="parsed" style="margin-bottom:12px"><div style="padding:12px">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+        <span style="font-size:14px;font-weight:600">✓ Week saved${planDone.listItems ? ` — ${planDone.listItems} item${planDone.listItems === 1 ? "" : "s"} added to your list` : ""}</span>
+        <button class="ic" id="planDoneClose" aria-label="Dismiss">✕</button>
+      </div>
+      ${planDone.listItems ? `<button class="btn btn-sky" id="planToCart" style="margin-top:10px">${prefs.walmartLinks ? "🛒 Put them in my Walmart cart" : "See the list"}</button>` : ""}
+    </div></div>`;
   if (!saved.length)
     html += `<p class="meta" style="text-align:center;margin-bottom:10px">${G("Fill the grimoire first, then bind recipes to nights here.", "Tip: save recipes first, then add them to days here.")}</p>`;
 
@@ -985,7 +998,11 @@ let cookTick = null;          // repaints the timeline's "now" line while it run
 let timers = [];              // running step timers — several at once, see startTimer()
 let nextTimerId = 1;
 let timerTick = null, alarmLoop = null, audioCtx = null;
-let shopping = false;
+let shopping = false;         // the Walmart cart panel on the list is open
+let walmart = [];             // "the one we buy": [{ key, name, item_id, title }] — see lib/walmart.js
+let wmEdit = null;            // { id, error, busy }: the list row whose paste-a-link box is open
+let cartSent = false;         // the cart link was just opened: ask whether it worked
+let planDone = null;          // { listItems }: a week was just saved — offer the next step
 let recipeMode = "import";  // "import" (link/paste), "manual", or "photo"
 let manualName = "", manualIngredients = "", manualDirections = "";
 let parsedDirty = false;      // ingredient list was hand-edited since parse
@@ -1031,8 +1048,8 @@ function saveLocal() {
   // without them; they come back the next time the server answers.
   const lean = saved.map(({ photos, ...r }) => r);
   const write = o => localStorage.setItem(LOCAL_KEY(me), JSON.stringify({ ...o, at: Date.now() }));
-  try { write({ list, pantry, saved: lean, outbox }); }
-  catch { try { write({ list, pantry, saved: [], outbox }); } catch {} } // full: the list matters most
+  try { write({ list, pantry, saved: lean, outbox, walmart }); }
+  catch { try { write({ list, pantry, saved: [], outbox, walmart }); } catch {} } // full: the list matters most
 }
 function loadLocal(user) {
   try {
@@ -1042,6 +1059,7 @@ function loadLocal(user) {
     pantry = Array.isArray(o.pantry) ? o.pantry : [];
     saved = Array.isArray(o.saved) ? o.saved : [];
     outbox = Array.isArray(o.outbox) ? o.outbox : [];
+    walmart = Array.isArray(o.walmart) ? o.walmart : [];
     return true;
   } catch { return false; }
 }
@@ -1117,13 +1135,17 @@ setInterval(() => { if (me && outbox.length) flushList(); }, 20000);
 async function refresh() {
   if (outbox.length) await flushList();
   const v = listVersion;
-  let p, l, s;
-  try { [p, l, s] = await Promise.all([apiT("/pantry"), apiT("/list"), apiT("/recipes")]); }
+  let p, l, s, w;
+  try {
+    [p, l, s, w] = await Promise.all([apiT("/pantry"), apiT("/list"), apiT("/recipes"),
+      apiT("/walmart").catch(() => null)]); // the list works without the Walmart picks
+  }
   catch { setOffline(true); render(); return; } // carry on with the copy on the phone
   if (!Array.isArray(p) || !Array.isArray(l) || !Array.isArray(s)) { // session gone
     showAuth(); return;
   }
   pantry = p; saved = s;
+  if (Array.isArray(w)) walmart = w;
   // A sync that finished while these were loading has the newer list.
   if (v === listVersion) list = applyOps(l, outbox);
   setOffline(false); saveLocal();
@@ -1201,6 +1223,7 @@ function syncTabs() {
 function goTab(key) {
   if (updateWaiting) reloadForUpdate(); // a new version was waiting for a quiet moment: this is one
   tab = key; viewing = null; err = "";
+  if (key !== "plan") planDone = null;
   try { localStorage.setItem(LAST_TAB_KEY, key); } catch {}
   syncTabs();
   window.scrollTo(0, 0);
@@ -2543,13 +2566,20 @@ function listRowHtml(it) {
   const id = esc(String(it.id));
   const here = sectionOf(it);
   const open = movingItem === String(it.id);
+  const pick = prefs.walmartLinks ? productFor(it.name, walmart) : null;
+  const small = "width:auto;padding:7px 12px;font-size:13px";
   const chip = on => `font-size:12px;border:1px solid ${on ? "var(--accent)" : "var(--border)"};border-radius:999px;padding:6px 11px;${on ? "color:var(--accent-ink);font-weight:600" : ""}`;
   const panel = open ? `
     <div class="row" style="margin-top:-9px;border-top-left-radius:0;border-top-right-radius:0;background:var(--bg);gap:6px;flex-wrap:wrap">
       <div style="display:flex;gap:8px;flex-basis:100%;flex-wrap:wrap">
-        ${prefs.walmartLinks ? `<a class="btn btn-sky" href="${wm(it.name)}" target="_blank" rel="noreferrer" style="width:auto;padding:7px 12px;font-size:13px;text-decoration:none">↗ Find on Walmart</a>` : ""}
-        <button class="btn btn-dark" data-ldel="${id}" style="width:auto;padding:7px 12px;font-size:13px;color:var(--danger-ink)">🗑 Remove</button>
+        ${!prefs.walmartLinks ? "" : pick
+          ? `<a class="btn btn-sky" href="${productUrl(pick.item_id)}" target="_blank" rel="noreferrer" style="${small};text-decoration:none">↗ ${esc(wmTitle(pick))}</a>
+             <button class="btn btn-dark" data-wmedit="${id}" style="${small}">Change</button>`
+          : `<a class="btn btn-sky" href="${wm(it.name)}" target="_blank" rel="noreferrer" style="${small};text-decoration:none">↗ Find on Walmart</a>
+             <button class="btn btn-dark" data-wmpaste="${id}" style="${small}">📋 Paste its link</button>`}
+        <button class="btn btn-dark" data-ldel="${id}" style="${small};color:var(--danger-ink)">🗑 Remove</button>
       </div>
+      ${prefs.walmartLinks ? wmEditor(it, "flex-basis:100%") : ""}
       <span class="meta" style="flex-basis:100%;margin-top:4px">Store section</span>
       ${SECTIONS.map(sec => `<button class="ic" data-lsection="${id}" data-key="${sec.key}" style="${chip(sec.key === here)}">${sec.icon} ${esc(sec.label)}</button>`).join("")}
     </div>` : "";
@@ -2558,7 +2588,7 @@ function listRowHtml(it) {
       <button class="check ${it.checked ? "on" : ""}" data-check="${id}" aria-label="${it.checked ? "Untick" : "Tick"} ${esc(it.name)}">${it.checked ? "✓" : ""}</button>
       <span style="flex:1;min-width:0;cursor:pointer" data-check="${id}">
         <span class="name ${it.checked ? "done" : ""}">${esc(it.name)}</span><br>
-        <span class="meta">${esc(it.pkg_label)}</span>
+        <span class="meta">${esc(it.pkg_label)}${pick ? ` · <span title="Goes in the Walmart cart: ${esc(wmTitle(pick))}">🛒</span>` : ""}</span>
       </span>
       <button class="ic" data-lqty="${id}" data-d="-1" aria-label="One less">−</button>
       <span class="qty">${it.packages} ×</span>
@@ -2586,28 +2616,117 @@ function listView() {
       + order(list).map(listRowHtml).join(""));
   html += `<div class="actions">
     <button class="btn btn-green" id="purchase" ${list.some(x => x.checked) ? "" : "disabled"}>${G("Carry the spoils down to the cellar", "Mark checked as purchased → Pantry", "🎁 All wrapped up → Larder")}</button>
-    ${prefs.walmartLinks ? `<button class="btn btn-sky" id="shop" style="width:auto;padding:10px 16px" ${list.some(x => !x.checked) ? "" : "disabled"}>🛒 Shop on Walmart</button>` : ""}
+    ${prefs.walmartLinks ? `<button class="btn btn-sky" id="shop" style="width:auto;padding:10px 16px" ${list.some(x => !x.checked) ? "" : "disabled"}>🛒 Walmart cart</button>` : ""}
   </div>
   <p style="font-size:12px;color:var(--muted-2);margin-top:8px;text-align:center">${G("What you bring home goes down whole — the full package joins your stock.", "Buying adds the full package to your pantry stock.")}${
     offline ? " With no signal, ticks are kept on this phone and bought items reach the pantry once you're back online." : ""}</p>`;
   return html;
 }
 
-function shopView() {
-  const items = list.filter(x => !x.checked);
-  let html = `<div class="parsed"><div class="parsed-head" style="display:flex;justify-content:space-between;align-items:center">
-    <span>Shopping — tap each to open its Walmart search</span>
-    <button class="ic" id="shopClose" style="font-size:18px">✕</button></div>`;
-  items.forEach(it => {
-    html += `<div class="pitem" style="justify-content:space-between">
-      <span style="flex:1"><span class="name">${esc(it.name)}</span> <span class="meta">${it.packages} × ${esc(it.pkg_label)}</span></span>
-      <a class="btn btn-sky" style="width:auto;padding:6px 14px;text-decoration:none" href="${wm(it.name)}" target="_blank" rel="noreferrer">Open ↗</a>
-      <button class="check" data-scheck="${it.id}" title="mark checked">✓</button>
+// ---------- Walmart cart ----------
+// The list, sent to a Walmart cart. Every item with a product picked for it
+// goes in with one link (lib/walmart.js builds it); the rest are listed with a
+// search and a place to paste the product's address, which is remembered for
+// every week after. The first week is mostly picking; after that it's one tap.
+const wmTitle = p => p.title || `Walmart item ${p.item_id || p.id}`;
+
+// The paste-a-link box under a row, when it's the one open.
+function wmEditor(it, style = "") {
+  if (!wmEdit || wmEdit.id !== String(it.id)) return "";
+  const id = esc(String(it.id));
+  const pick = productFor(it.name, walmart);
+  return `<div data-wmbox style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;${style}">
+      <input data-wminput placeholder="Paste the product's Walmart link" autocomplete="off" autocapitalize="off" spellcheck="false"
+        style="flex:1 1 180px;min-width:0;border:1px solid var(--border-strong);border-radius:8px;padding:8px;font-size:14px" />
+      <button class="btn btn-dark" data-wmsave="${id}" ${wmEdit.busy ? "disabled" : ""} style="width:auto;padding:8px 14px;font-size:13px">${wmEdit.busy ? "Saving…" : "Save"}</button>
+      ${pick ? `<button class="btn btn-dark" data-wmunlink="${id}" style="width:auto;padding:8px 12px;font-size:13px;color:var(--danger-ink)">Forget</button>` : ""}
+      <button class="ic" data-wmcancel aria-label="Close">✕</button>
+      <span class="meta" style="flex-basis:100%">On Walmart, open the exact one you buy → Share → Copy link. It's remembered for “${esc(it.name)}” from now on.</span>
+      ${wmEdit.error ? `<span class="err" style="flex-basis:100%;margin-top:0">${esc(wmEdit.error)}</span>` : ""}
     </div>`;
-  });
-  html += `<div style="padding:10px 12px;background:var(--bg);border-top:1px solid var(--surface-2);font-size:12px;color:var(--muted)">
-    Check items off as you add them to your Walmart cart.</div></div>`;
-  return html;
+}
+
+function shopView() {
+  const { ready, missing, links } = planCart(list, walmart);
+  const first = links[0];
+  const part = first ? ready.slice(0, first.count) : [];
+  const rowsIn = part.reduce((n, r) => n + r.rows.length, 0);
+  const things = n => `${n} item${n === 1 ? "" : "s"}`;
+  let html = `<div class="parsed"><div class="parsed-head" style="display:flex;justify-content:space-between;align-items:center">
+    <span>🛒 Walmart cart</span>
+    <button class="ic" id="shopClose" style="font-size:18px" aria-label="Close">✕</button></div>`;
+
+  if (first) {
+    html += `<div style="padding:12px">
+      <a class="btn btn-green" id="wmGo" href="${esc(first.url)}" target="_blank" rel="noreferrer" style="display:block;text-align:center;text-decoration:none">
+        Put ${things(first.count)} in my Walmart cart ↗</a>
+      <p class="meta" style="margin-top:8px">${links.length > 1 ? `The first ${first.count} of ${ready.length} — tick these off and the rest come next. ` : ""}Opens Walmart with them in your cart. Sign in there, and pick your pickup or delivery time as usual.</p>
+      ${cartSent ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--border-strong);border-radius:10px">
+        <div style="font-size:14px;font-weight:600;margin-bottom:8px">Did they land in your cart?</div>
+        <button class="btn btn-dark" id="wmDone">✓ Yes — tick ${rowsIn === 1 ? "it" : `all ${rowsIn}`} off</button>
+        <p class="meta" style="margin-top:8px">If Walmart showed an error instead, one of these is probably no longer sold. Use the ↗ on each line to add them one at a time, and pick a new product for the one that fails.</p>
+      </div>` : ""}
+    </div>`;
+    ready.forEach((r, i) => {
+      const it = r.rows[0], id = esc(String(it.id));
+      html += `<div class="pitem" style="justify-content:space-between;${i >= part.length ? "opacity:.6" : ""}">
+        <span style="flex:1;min-width:0"><span class="name">${esc(r.rows.map(x => x.name).join(" + "))}</span> <span class="meta">${r.qty} ×</span><br>
+          <span class="meta">${esc(wmTitle(r))}</span></span>
+        <a class="ic" href="${esc(cartUrl([r]))}" target="_blank" rel="noreferrer" title="Add just this one to the cart" aria-label="Add just ${esc(it.name)} to the cart" style="text-decoration:none">↗</a>
+        <button class="ic" data-wmedit="${id}" title="Pick a different product" aria-label="Pick a different product for ${esc(it.name)}">✎</button>
+      </div>${wmEdit && wmEdit.id === String(it.id) ? `<div class="pitem" style="background:var(--bg)">${wmEditor(it, "flex:1")}</div>` : ""}`;
+    });
+  }
+
+  if (missing.length) {
+    html += `<div style="padding:10px 12px;background:var(--bg);border-top:1px solid var(--surface-2)">
+      <div class="meta" style="font-weight:600;letter-spacing:.04em">NOT PICKED YET · ${missing.length}</div>
+      <div class="meta" style="margin-top:3px">Find the one you buy, copy its link, and paste it here — once. After that it goes in the cart on its own.</div></div>`;
+    missing.forEach(it => {
+      const id = esc(String(it.id));
+      html += `<div class="pitem" style="flex-wrap:wrap;gap:8px">
+        <span style="flex:1 1 100%;min-width:0"><span class="name">${esc(it.name)}</span> <span class="meta">${it.packages} × ${esc(it.pkg_label)}</span></span>
+        <a class="btn btn-sky" style="width:auto;padding:6px 12px;font-size:13px;text-decoration:none" href="${wm(it.name)}" target="_blank" rel="noreferrer">Find ↗</a>
+        <button class="btn btn-dark" data-wmpaste="${id}" style="width:auto;padding:6px 12px;font-size:13px">📋 Paste link</button>
+        <button class="check" data-scheck="${id}" style="margin-left:auto" title="Got it another way — tick it off" aria-label="Tick off ${esc(it.name)}">✓</button>
+      </div>${wmEdit && wmEdit.id === String(it.id) ? `<div class="pitem" style="background:var(--bg)">${wmEditor(it, "flex:1")}</div>` : ""}`;
+    });
+  }
+  if (!first && !missing.length)
+    html += `<p class="meta" style="padding:12px;text-align:center">Everything on the list is ticked off.</p>`;
+  return html + `</div>`;
+}
+
+// Remember (or forget) the Walmart product for a list item. The page checks
+// the paste first so a wrong one is caught without a round trip; the server
+// checks again and is the one that can follow a short link.
+async function savePick(it, text) {
+  const id = String(it.id);
+  const read = readWalmartLink(text);
+  if (read.error) { wmEdit = { id, error: read.error }; render(); return; }
+  wmEdit = { id, busy: true }; render();
+  try {
+    const r = await api("/walmart", J({ m: "PUT", b: { name: it.name, link: text } }));
+    if (r.error) throw new Error(r.error);
+    walmart = r.products; wmEdit = null; saveLocal();
+  } catch (e) {
+    wmEdit = { id, error: e instanceof TypeError ? "Couldn't reach the server — try again when you have signal." : e.message };
+  }
+  render();
+}
+async function forgetPick(it) {
+  try {
+    const r = await api("/walmart", J({ m: "DELETE", b: { name: it.name } }));
+    if (Array.isArray(r.products)) { walmart = r.products; saveLocal(); }
+    wmEdit = null;
+  } catch { wmEdit = { id: String(it.id), error: "Couldn't reach the server — try again when you have signal." }; }
+  render();
+}
+function openWmEditor(it, error = "") {
+  wmEdit = { id: String(it.id), error };
+  render();
+  const box = document.querySelector("[data-wminput]");
+  if (box && !error) box.focus();
 }
 
 // Inline "take some out" editor shown under a pantry row: amount + unit, applied
@@ -2946,7 +3065,7 @@ function settingsView() {
       <h2>Shopping list</h2>
       ${flip("groupSections", "Group by store section", "Produce, dairy, frozen… in the order you walk the store")}
       ${flip("checkedToBottom", "Move ticked items to the bottom", "So what's left to get stays at the top")}
-      ${flip("walmartLinks", "Show Walmart links", "The ↗ on each item and the Shop on Walmart button")}
+      ${flip("walmartLinks", "Walmart cart", "Remember the product you buy for each item and send the list to your Walmart cart")}
     </div>
 
     <div class="set-card">
@@ -3338,13 +3457,46 @@ function wire() {
   });
   const pu = $("#purchase"); if (pu) pu.onclick = () =>
     changeList({ op: "purchase", refs: list.filter(x => x.checked).map(x => x.id) });
-  const sh = $("#shop"); if (sh) sh.onclick = () => {
-    shopping = true;
-    const first = list.find(x => !x.checked);
-    if (first) window.open(wm(first.name), "_blank");
+  const sh = $("#shop"); if (sh) sh.onclick = () => { shopping = true; cartSent = false; render(); window.scrollTo(0, 0); };
+  const sc = $("#shopClose"); if (sc) sc.onclick = () => { shopping = false; cartSent = false; wmEdit = null; render(); };
+  // The link itself does the work; all the page does is ask afterwards whether
+  // it worked. Drawn a moment later so the tap isn't interrupted by a redraw.
+  const wg = $("#wmGo"); if (wg) wg.onclick = () => { cartSent = true; setTimeout(() => { if (tab === "list") render(); }, 400); };
+  const wd = $("#wmDone"); if (wd) wd.onclick = () => {
+    const { ready, links } = planCart(list, walmart);
+    const rows = links.length ? ready.slice(0, links[0].count).flatMap(r => r.rows) : [];
+    cartSent = false; buzz();
+    changeList(rows.map(it => ({ op: "set", ref: it.id, checked: true })));
     render();
   };
-  const sc = $("#shopClose"); if (sc) sc.onclick = () => { shopping = false; render(); };
+  document.querySelectorAll("[data-wmedit]").forEach(b => b.onclick = () => {
+    const it = listRow(b.dataset.wmedit); if (!it) return;
+    if (wmEdit && wmEdit.id === String(it.id)) { wmEdit = null; render(); } else openWmEditor(it);
+  });
+  // One tap when the phone lets a page read the clipboard; otherwise (or when
+  // what's on it isn't a product link) the box opens to paste into by hand.
+  document.querySelectorAll("[data-wmpaste]").forEach(b => b.onclick = async () => {
+    const it = listRow(b.dataset.wmpaste); if (!it) return;
+    let text = "";
+    try { text = await navigator.clipboard.readText(); } catch {}
+    if (!text.trim()) return openWmEditor(it);
+    const read = readWalmartLink(text);
+    if (read.error) return openWmEditor(it, read.error);
+    savePick(it, text);
+  });
+  document.querySelectorAll("[data-wmsave]").forEach(b => b.onclick = () => {
+    const it = listRow(b.dataset.wmsave); if (!it) return;
+    savePick(it, b.closest("[data-wmbox]").querySelector("[data-wminput]").value);
+  });
+  document.querySelectorAll("[data-wminput]").forEach(i => i.onkeydown = e => {
+    if (e.key === "Enter") i.closest("[data-wmbox]").querySelector("[data-wmsave]").click();
+  });
+  document.querySelectorAll("[data-wmunlink]").forEach(b => b.onclick = () => {
+    const it = listRow(b.dataset.wmunlink); if (it) forgetPick(it);
+  });
+  document.querySelectorAll("[data-wmcancel]").forEach(b => b.onclick = () => { wmEdit = null; render(); });
+  const pdc = $("#planDoneClose"); if (pdc) pdc.onclick = () => { planDone = null; render(); };
+  const ptc = $("#planToCart"); if (ptc) ptc.onclick = () => { shopping = prefs.walmartLinks; cartSent = false; goTab("list"); };
   document.querySelectorAll("[data-scheck]").forEach(b => b.onclick = () => {
     const it = listRow(b.dataset.scheck); if (it) { buzz(); changeList({ op: "set", ref: it.id, checked: true }); }
   });
@@ -4145,7 +4297,7 @@ async function logOut() {
   try { await apiT("/logout", { method: "POST" }); } catch {}
   // Logging out also takes this account's copy off the phone.
   if (me) forgetLocal(me);
-  me = null; list = []; pantry = []; saved = []; outbox = []; offline = false; netStatus();
+  me = null; list = []; pantry = []; saved = []; outbox = []; walmart = []; wmEdit = null; offline = false; netStatus();
   const sb = $("#settingsBtn"); if (sb) sb.style.display = "none";
   authMode = "login"; showAuth();
 }

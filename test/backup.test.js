@@ -131,3 +131,15 @@ test("a restore that would change nothing says so", () => {
   const plan = planRestore(data, { recipes: [{ id: 1, title: "Chilli" }] });
   assert.match(describeRestore(plan), /Nothing new/);
 });
+
+test("Walmart picks merge by item name, and the one already here wins", () => {
+  const data = readBackup(file({ walmart: [
+    { name: "Milk", item_id: "10450114", title: "Whole Milk" },
+    { name: "eggs", item_id: "145051970" },
+    { name: "butter", item_id: "not-a-number" },
+  ] })).data;
+  const plan = planRestore(data, { walmart: [{ name: "milks" }] });
+  assert.deepEqual(plan.add.walmart.map((w) => w.name), ["eggs"]);
+  assert.equal(plan.skipped.walmart, 1);
+  assert.match(describeRestore(plan), /1 Walmart pick\b/);
+});

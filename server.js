@@ -19,6 +19,7 @@ import { expiryDigest, DIGEST_HOUR } from "./lib/waste.js";
 import { readBackup, planRestore, describeRestore, BACKUP_VERSION } from "./lib/backup.js";
 import { cleanOps } from "./lib/offline.js";
 import { speakable } from "./lib/speech.js";
+import { readWalmartLink, resolveShortLink, productKey } from "./lib/walmart.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -153,6 +154,15 @@ db.exec(`
     servings REAL NOT NULL DEFAULT 1,   -- nights this cook feeds; 1 on a leftover night
     cook_date TEXT DEFAULT '',   -- on a leftover night, the day it was cooked
     created INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS walmart_items (
+    user_id INTEGER NOT NULL,
+    key TEXT NOT NULL,           -- productKey(name): what a list item is matched by
+    name TEXT NOT NULL,          -- the list item as it was written when picked
+    item_id TEXT NOT NULL,       -- Walmart's item number, as in walmart.com/ip/<name>/<number>
+    title TEXT DEFAULT '',       -- the product's name, read from its address
+    updated INTEGER NOT NULL,
+    PRIMARY KEY (user_id, key)
   );
 `);
 
@@ -998,6 +1008,35 @@ app.post("/api/receipt", requireAuth, async (req, res) => {
     }));
   if (!items.length) return res.status(422).json({ error: "No items found on that receipt. Try a clearer photo." });
   res.json({ items });
+});
+
+// ---------- Walmart: "the one we buy" ----------
+// The list says "milk"; a Walmart cart link needs an item number. So each item
+// name can have one product remembered against it, picked once by pasting the
+// product's Walmart address. lib/walmart.js reads the address and builds the
+// cart link; all this side does is keep the picks, per account, so every phone
+// in the house has them. Nothing here talks to Walmart except to follow one of
+// its own short links to the product it points at.
+const walmartRows = (uid) =>
+  db.prepare("SELECT key,name,item_id,title FROM walmart_items WHERE user_id=? ORDER BY name").all(uid);
+
+app.get("/api/walmart", requireAuth, (req, res) => res.json(walmartRows(req.userId)));
+
+app.put("/api/walmart", requireAuth, async (req, res) => {
+  const name = String(req.body.name || "").trim().slice(0, 200);
+  if (!name) return res.status(400).json({ error: "Which list item is this for?" });
+  let read = readWalmartLink(req.body.link);
+  if (read.short) read = await resolveShortLink(read.short, fetch);
+  if (!read.id) return res.status(400).json({ error: read.error || "That isn't a Walmart product link." });
+  db.prepare(`INSERT INTO walmart_items (user_id,key,name,item_id,title,updated) VALUES (?,?,?,?,?,?)
+    ON CONFLICT(user_id,key) DO UPDATE SET name=excluded.name, item_id=excluded.item_id, title=excluded.title, updated=excluded.updated`)
+    .run(req.userId, productKey(name), name, read.id, read.title || "", Date.now());
+  res.json({ ok: true, products: walmartRows(req.userId) });
+});
+
+app.delete("/api/walmart", requireAuth, (req, res) => {
+  db.prepare("DELETE FROM walmart_items WHERE user_id=? AND key=?").run(req.userId, productKey(String(req.body.name || "")));
+  res.json({ ok: true, products: walmartRows(req.userId) });
 });
 
 // ---------- spending ----------
@@ -1864,6 +1903,7 @@ app.get("/api/export", requireAuth, (req, res) => {
     list: rows("SELECT name,packages,base_unit,pkg_label,pkg_base,checked FROM list WHERE user_id=? ORDER BY id"),
     meals: rows("SELECT date,meal_time,title,kind,servings,cook_date,created FROM meal_plan WHERE user_id=? ORDER BY date"),
     purchases: rows("SELECT name,price,packages,ym,bought,source FROM purchases WHERE user_id=? ORDER BY bought"),
+    walmart: rows("SELECT name,item_id,title FROM walmart_items WHERE user_id=? ORDER BY name"),
   };
   const day = new Date().toISOString().slice(0, 10);
   res.setHeader("Content-Disposition", `attachment; filename="pantry-backup-${day}.json"`);
@@ -1884,6 +1924,7 @@ app.post("/api/import", requireAuth, (req, res) => {
     list: db.prepare("SELECT name FROM list WHERE user_id=?").all(req.userId),
     meals: db.prepare("SELECT date,title FROM meal_plan WHERE user_id=?").all(req.userId),
     purchases: db.prepare("SELECT name,price,bought FROM purchases WHERE user_id=?").all(req.userId),
+    walmart: db.prepare("SELECT name FROM walmart_items WHERE user_id=?").all(req.userId),
   };
   const plan = planRestore(data, existing, { mode });
   const summary = describeRestore(plan);
@@ -1892,7 +1933,7 @@ app.post("/api/import", requireAuth, (req, res) => {
   const now = Date.now();
   db.transaction(() => {
     if (plan.clear) {
-      for (const t of ["recipes", "pantry", "list", "meal_plan", "purchases"])
+      for (const t of ["recipes", "pantry", "list", "meal_plan", "purchases", "walmart_items"])
         db.prepare(`DELETE FROM ${t} WHERE user_id=?`).run(req.userId);
     }
     for (const r of plan.add.recipes) {
@@ -1924,6 +1965,13 @@ app.post("/api/import", requireAuth, (req, res) => {
       db.prepare("INSERT INTO purchases (user_id,name,price,packages,ym,bought,source) VALUES (?,?,?,?,?,?,?)")
         .run(req.userId, str(p.name), num(p.price), num(p.packages) || 1, str(p.ym),
           int(p.bought) || now, str(p.source) || "backup");
+    }
+    // The item number is checked again on the way in: it ends up in a link.
+    for (const w of plan.add.walmart) {
+      const read = readWalmartLink(str(w.item_id));
+      if (!read.id || !str(w.name).trim()) continue;
+      db.prepare("INSERT OR REPLACE INTO walmart_items (user_id,key,name,item_id,title,updated) VALUES (?,?,?,?,?,?)")
+        .run(req.userId, productKey(str(w.name)), str(w.name).trim().slice(0, 200), read.id, str(w.title).slice(0, 120), now);
     }
   })();
 
