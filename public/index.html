@@ -2756,6 +2756,33 @@ async function forgetPick(it) {
   } catch { wmEdit = { id: String(it.id), error: "Couldn't reach the server — try again when you have signal." }; }
   render();
 }
+// Everything a copy carries, not only its plain text. Copying a product in the
+// Walmart app on an iPhone puts the message and the link on the clipboard as
+// separate things, and a text box is handed just the words — so the link has
+// to be asked for by name. All of it is joined up and lib/walmart.js picks the
+// link out.
+const CLIP_TYPES = ["text/uri-list", "text/plain", "text/html"];
+function pastedText(dt) {
+  const parts = [];
+  for (const t of ["text/uri-list", "URL", "text/plain", "text/html"]) {
+    try { const v = dt.getData(t); if (v && !parts.includes(v)) parts.push(v); } catch {}
+  }
+  return parts.join("\n");
+}
+async function clipboardText() {
+  const parts = [];
+  try {
+    for (const item of await navigator.clipboard.read())
+      for (const t of CLIP_TYPES) {
+        if (!item.types.includes(t)) continue;
+        try { const v = await (await item.getType(t)).text(); if (v && !parts.includes(v)) parts.push(v); } catch {}
+      }
+  } catch {}
+  // Browsers without read(), or that refused it, may still give the text.
+  if (!parts.length) { try { const v = await navigator.clipboard.readText(); if (v) parts.push(v); } catch {} }
+  return parts.join("\n");
+}
+
 function openWmEditor(it, error = "") {
   wmEdit = { id: String(it.id), error };
   render();
@@ -3511,8 +3538,7 @@ function wire() {
   // what's on it isn't a product link) the box opens to paste into by hand.
   document.querySelectorAll("[data-wmpaste]").forEach(b => b.onclick = async () => {
     const it = listRow(b.dataset.wmpaste); if (!it) return;
-    let text = "";
-    try { text = await navigator.clipboard.readText(); } catch {}
+    const text = await clipboardText();
     if (!text.trim()) return openWmEditor(it);
     const read = readWalmartLink(text);
     if (read.error) return openWmEditor(it, read.error);
@@ -3530,11 +3556,19 @@ function wire() {
     // Pasting is the whole job, so a paste with a product link in it saves
     // there and then. Anything else lands in the box to be looked at.
     i.onpaste = e => {
-      const text = e.clipboardData ? e.clipboardData.getData("text") : "";
       const it = listRow(i.dataset.wmfor);
-      if (!it || !text || readWalmartLink(text).error) return;
-      e.preventDefault();
-      savePick(it, text);
+      if (!it || !e.clipboardData) return;
+      const text = pastedText(e.clipboardData);
+      if (text && !readWalmartLink(text).error) { e.preventDefault(); savePick(it, text); return; }
+      // Some of a paste is only handed over a moment later, piece by piece.
+      // The words land in the box meanwhile; if a link turns up, it's saved.
+      const strings = [...(e.clipboardData.items || [])].filter(x => x.kind === "string");
+      const got = [];
+      let left = strings.length;
+      strings.forEach(x => x.getAsString(v => {
+        if (v) got.push(v);
+        if (--left === 0 && !readWalmartLink(got.join("\n")).error) savePick(it, got.join("\n"));
+      }));
     };
   });
   document.querySelectorAll("[data-wmunlink]").forEach(b => b.onclick = () => {
