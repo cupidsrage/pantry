@@ -48,6 +48,26 @@ test("the whole of what Share → Copy gives is accepted, wherever the link sits
   }
 });
 
+test("the pieces of an iPhone copy — words, link and markup as separate things — read as one", () => {
+  // What the page joins together from the clipboard: the link as its own item,
+  // the message with no link in it, and the HTML form of the same thing.
+  const joined = [
+    "https://www.walmart.com/ip/Great-Value-Whole-Milk-Gallon/10450114?sid=abc",
+    "Check out what I found at Walmart!",
+    '<meta charset="utf-8"><a href="https://www.walmart.com/ip/Great-Value-Whole-Milk-Gallon/10450114?sid=abc&amp;x=1">Great Value Whole Milk</a>',
+  ].join("\n");
+  assert.deepEqual(readWalmartLink(joined), { id: "10450114", title: "Great Value Whole Milk Gallon" });
+  // The link only in the markup, a long way in.
+  const html = "<div>" + "x".repeat(5000) + '</div><a href="https://www.walmart.com/ip/Eggs-12-ct/145051970">Eggs</a>';
+  assert.equal(readWalmartLink("Look at these\n" + html).id, "145051970");
+});
+
+test("words with no link at all say that the link didn't come through", () => {
+  const r = readWalmartLink("Check out what I found at Walmart!");
+  assert.equal(r.id, undefined);
+  assert.match(r.error, /Only the words/);
+});
+
 test("a message whose link is one of Walmart's short ones is handed to the server", () => {
   assert.deepEqual(readWalmartLink("Check this out!\nhttps://w-mt.co/g/AbC123"), { short: "https://w-mt.co/g/AbC123" });
   assert.deepEqual(readWalmartLink("Check this out! walmrt.us/3AbCdEf"), { short: "https://walmrt.us/3AbCdEf" });
