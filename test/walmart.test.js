@@ -30,6 +30,35 @@ test("the text a share sheet wraps round the link is ignored", () => {
   assert.equal(r.id, "10315394");
 });
 
+test("the whole of what Share → Copy gives is accepted, wherever the link sits in it", () => {
+  const link = "https://www.walmart.com/ip/Great-Value-Whole-Milk-Gallon/10450114?sid=abc-123";
+  for (const pasted of [
+    `Check out what I found at Walmart!\n${link}`,
+    `Check out what I found at Walmart! ${link}`,
+    `Great Value Whole Milk, 1 gal\n\n${link}\n\nSent from my iPhone`,
+    `I found this on Walmart:${link}`,                     // no space before it
+    `“Great Value Milk” — ${link}.`,
+    `Look: www.walmart.com/ip/Great-Value-Whole-Milk-Gallon/10450114 (the big one)`,
+    // a one-line box drops the line breaks, gluing the next words on
+    "Found this! https://www.walmart.com/ip/Great-Value-Whole-Milk-Gallon/10450114Sent from my iPhone",
+  ]) {
+    const r = readWalmartLink(pasted);
+    assert.equal(r.id, "10450114", pasted);
+    assert.equal(r.title, "Great Value Whole Milk Gallon", pasted);
+  }
+});
+
+test("a message whose link is one of Walmart's short ones is handed to the server", () => {
+  assert.deepEqual(readWalmartLink("Check this out!\nhttps://w-mt.co/g/AbC123"), { short: "https://w-mt.co/g/AbC123" });
+  assert.deepEqual(readWalmartLink("Check this out! walmrt.us/3AbCdEf"), { short: "https://walmrt.us/3AbCdEf" });
+});
+
+test("a link to somewhere else says where it went, so it can be put right", () => {
+  const r = readWalmartLink("Check this out! https://www.example.com/p/10450114");
+  assert.equal(r.id, undefined);
+  assert.match(r.error, /example\.com/);
+});
+
 test("an affiliate link is read through to the product inside it", () => {
   const inner = encodeURIComponent("https://www.walmart.com/ip/Olive-Oil/10315012?x=1");
   assert.equal(readWalmartLink(`https://goto.walmart.com/c/123/456/789?u=${inner}`).id, "10315012");

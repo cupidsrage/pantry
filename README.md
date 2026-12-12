@@ -139,8 +139,9 @@ product for go in with one button — **Put 12 items in my Walmart cart** — wh
 opens Walmart (the site, or the app if your phone hands the link to it) with
 them already in the cart, at the quantities on the list. You sign in there and
 choose pickup or delivery as usual. Items you haven't picked a product for yet
-each get **Find ↗**, which opens a Walmart search, and **📋 Paste link**: open
-the exact one you buy, Share → Copy link, come back and tap Paste. That choice
+each get **Find ↗**, which opens a Walmart search, and **📋 Paste**: open
+the exact one you buy, Share → Copy, come back and tap Paste. Whatever message
+the Walmart app puts round the link is ignored — paste all of it. That choice
 is remembered for that item from then on, on every phone signed in to the
 account, so the first week is mostly picking and the weeks after are one tap.
 Accepting a plan on the **Plan** tab offers the same button straight away.

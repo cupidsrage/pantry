@@ -2610,7 +2610,7 @@ function listRowHtml(it) {
           ? `<a class="btn btn-sky" href="${productUrl(pick.item_id)}" target="_blank" rel="noreferrer" style="${small};text-decoration:none">↗ ${esc(wmTitle(pick))}</a>
              <button class="btn btn-dark" data-wmedit="${id}" style="${small}">Change</button>`
           : `<a class="btn btn-sky" href="${wm(it.name)}" target="_blank" rel="noreferrer" style="${small};text-decoration:none">↗ Find on Walmart</a>
-             <button class="btn btn-dark" data-wmpaste="${id}" style="${small}">📋 Paste its link</button>`}
+             <button class="btn btn-dark" data-wmpaste="${id}" style="${small}">📋 Paste from Walmart</button>`}
         <button class="btn btn-dark" data-ldel="${id}" style="${small};color:var(--danger-ink)">🗑 Remove</button>
       </div>
       ${prefs.walmartLinks ? wmEditor(it, "flex-basis:100%") : ""}
@@ -2670,12 +2670,12 @@ function wmEditor(it, style = "") {
   const id = esc(String(it.id));
   const pick = productFor(it.name, walmart);
   return `<div data-wmbox style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;${style}">
-      <input data-wminput placeholder="Paste the product's Walmart link" autocomplete="off" autocapitalize="off" spellcheck="false"
-        style="flex:1 1 180px;min-width:0;border:1px solid var(--border-strong);border-radius:8px;padding:8px;font-size:14px" />
+      <textarea data-wminput data-wmfor="${id}" rows="2" placeholder="Paste what Walmart copied — message and all" autocomplete="off" autocapitalize="off" spellcheck="false"
+        style="flex:1 1 180px;min-width:0;border:1px solid var(--border-strong);border-radius:8px;padding:8px;font-size:14px;width:auto;height:58px"></textarea>
       <button class="btn btn-dark" data-wmsave="${id}" ${wmEdit.busy ? "disabled" : ""} style="width:auto;padding:8px 14px;font-size:13px">${wmEdit.busy ? "Saving…" : "Save"}</button>
       ${pick ? `<button class="btn btn-dark" data-wmunlink="${id}" style="width:auto;padding:8px 12px;font-size:13px;color:var(--danger-ink)">Forget</button>` : ""}
       <button class="ic" data-wmcancel aria-label="Close">✕</button>
-      <span class="meta" style="flex-basis:100%">On Walmart, open the exact one you buy → Share → Copy link. It's remembered for “${esc(it.name)}” from now on.</span>
+      <span class="meta" style="flex-basis:100%">On Walmart, open the exact one you buy → Share → Copy, then paste here. Paste all of it — any message that comes with the link is ignored. It's remembered for “${esc(it.name)}” from now on.</span>
       ${wmEdit.error ? `<span class="err" style="flex-basis:100%;margin-top:0">${esc(wmEdit.error)}</span>` : ""}
     </div>`;
 }
@@ -2715,13 +2715,13 @@ function shopView() {
   if (missing.length) {
     html += `<div style="padding:10px 12px;background:var(--bg);border-top:1px solid var(--surface-2)">
       <div class="meta" style="font-weight:600;letter-spacing:.04em">NOT PICKED YET · ${missing.length}</div>
-      <div class="meta" style="margin-top:3px">Find the one you buy, copy its link, and paste it here — once. After that it goes in the cart on its own.</div></div>`;
+      <div class="meta" style="margin-top:3px">Find the one you buy, then Share → Copy, and tap Paste here — once. The message Walmart puts with the link doesn't matter. After that it goes in the cart on its own.</div></div>`;
     missing.forEach(it => {
       const id = esc(String(it.id));
       html += `<div class="pitem" style="flex-wrap:wrap;gap:8px">
         <span style="flex:1 1 100%;min-width:0"><span class="name">${esc(it.name)}</span> <span class="meta">${it.packages} × ${esc(it.pkg_label)}</span></span>
         <a class="btn btn-sky" style="width:auto;padding:6px 12px;font-size:13px;text-decoration:none" href="${wm(it.name)}" target="_blank" rel="noreferrer">Find ↗</a>
-        <button class="btn btn-dark" data-wmpaste="${id}" style="width:auto;padding:6px 12px;font-size:13px">📋 Paste link</button>
+        <button class="btn btn-dark" data-wmpaste="${id}" style="width:auto;padding:6px 12px;font-size:13px">📋 Paste</button>
         <button class="check" data-scheck="${id}" style="margin-left:auto" title="Got it another way — tick it off" aria-label="Tick off ${esc(it.name)}">✓</button>
       </div>${wmEdit && wmEdit.id === String(it.id) ? `<div class="pitem" style="background:var(--bg)">${wmEditor(it, "flex:1")}</div>` : ""}`;
     });
@@ -3522,8 +3522,20 @@ function wire() {
     const it = listRow(b.dataset.wmsave); if (!it) return;
     savePick(it, b.closest("[data-wmbox]").querySelector("[data-wminput]").value);
   });
-  document.querySelectorAll("[data-wminput]").forEach(i => i.onkeydown = e => {
-    if (e.key === "Enter") i.closest("[data-wmbox]").querySelector("[data-wmsave]").click();
+  document.querySelectorAll("[data-wminput]").forEach(i => {
+    i.onkeydown = e => {
+      if (e.key !== "Enter") return;
+      e.preventDefault(); i.closest("[data-wmbox]").querySelector("[data-wmsave]").click();
+    };
+    // Pasting is the whole job, so a paste with a product link in it saves
+    // there and then. Anything else lands in the box to be looked at.
+    i.onpaste = e => {
+      const text = e.clipboardData ? e.clipboardData.getData("text") : "";
+      const it = listRow(i.dataset.wmfor);
+      if (!it || !text || readWalmartLink(text).error) return;
+      e.preventDefault();
+      savePick(it, text);
+    };
   });
   document.querySelectorAll("[data-wmunlink]").forEach(b => b.onclick = () => {
     const it = listRow(b.dataset.wmunlink); if (it) forgetPick(it);
