@@ -2653,7 +2653,10 @@ function listView() {
     ${prefs.walmartLinks ? `<button class="btn btn-sky" id="shop" style="width:auto;padding:10px 16px" ${list.some(x => !x.checked) ? "" : "disabled"}>🛒 Walmart cart</button>` : ""}
   </div>
   <p style="font-size:12px;color:var(--muted-2);margin-top:8px;text-align:center">${G("What you bring home goes down whole — the full package joins your stock.", "Buying adds the full package to your pantry stock.")}${
-    offline ? " With no signal, ticks are kept on this phone and bought items reach the pantry once you're back online." : ""}</p>`;
+    offline ? " With no signal, ticks are kept on this phone and bought items reach the pantry once you're back online." : ""}</p>
+  <p style="text-align:center;margin-top:14px">
+    <button class="btn btn-dark" id="listClear" style="width:auto;padding:8px 16px;font-size:13px;color:var(--danger-ink)">🗑 Empty the list</button>
+  </p>`;
   return html;
 }
 
@@ -3516,6 +3519,15 @@ function wire() {
     changeList({ op: "set", ref: it.id, section: b.dataset.key });
     render();
   });
+  // Everything off the list in one go — ticked or not, and nothing goes to the
+  // pantry. It always asks first, whatever "ask before deleting" is set to:
+  // one stray tap shouldn't cost a week's list.
+  const lc = $("#listClear"); if (lc) lc.onclick = () => {
+    const n = list.length;
+    if (!n || !confirm(`Remove ${n === 1 ? "the 1 item" : `all ${n} items`} from the list?\n\nNothing is added to the pantry.`)) return;
+    shopping = false; cartSent = false; wmEdit = null; movingItem = null;
+    changeList(list.map(x => ({ op: "delete", ref: x.id })));
+  };
   const pu = $("#purchase"); if (pu) pu.onclick = () =>
     changeList({ op: "purchase", refs: list.filter(x => x.checked).map(x => x.id) });
   const sh = $("#shop"); if (sh) sh.onclick = () => { shopping = true; cartSent = false; render(); window.scrollTo(0, 0); };
