@@ -376,7 +376,9 @@ look is stored on the server, so each phone/browser picks its own):
 - **Account** — backup and restore, reset settings, log out.
 
 On the list, each row keeps the tick, the name (tap it to tick) and − / +;
-store section, Walmart and remove are behind **⋯**.
+store section, Walmart and remove are behind **⋯**. **🗑 Empty the list** at the
+bottom clears every item at once, ticked or not, after asking; nothing goes to
+the pantry.
 
 How it's built:
 
