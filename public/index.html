@@ -1625,10 +1625,12 @@ function publicView() {
 // recipes until you press "Save to my recipes" on one.
 let cookbooks = [], openBook = null, bookRecipes = [], bookSort = "book", bookFilter = "";
 let bookSearch = "", bookSearchResults = null, bookSearchTimer = null;
-let bookUpload = { busy: false, msg: "", tone: "var(--muted)" }, bookPoll = null;
+let bookUpload = { busy: false, msg: "", tone: "var(--muted)" }, bookPoll = null, bookLink = "";
+let library = null;   // /api/library: can the owner add the free library, and how it's going
 
 async function loadCookbooks() {
-  const r = await api("/cookbooks").catch(() => null);
+  const [r, lib] = await Promise.all([api("/cookbooks").catch(() => null), api("/library").catch(() => null)]);
+  if (lib && !lib.error) library = lib;
   if (!Array.isArray(r)) { if (r && r.error) showAuth(); return; }
   cookbooks = r;
   if (openBook) {
@@ -1644,7 +1646,7 @@ async function loadCookbooks() {
   if (bookUpload.tone === "var(--text-2)" && !cookbooks.some(b => b.status === "reading")) bookUpload = { busy: false, msg: "", tone: "" };
   // Books still being read: look again shortly, while this tab is open.
   clearTimeout(bookPoll);
-  if (cookbooks.some(b => b.status === "reading"))
+  if (cookbooks.some(b => b.status === "reading") || (library && library.running))
     bookPoll = setTimeout(() => { if (tab === "books" && !viewing) loadCookbooks(); }, 6000);
   if (tab === "books" && !viewing && !busyTyping()) render();
 }
@@ -1660,6 +1662,41 @@ async function openBookRecipe(id) {
   window.scrollTo(0, 0);
   render();
 }
+async function addCookbookLink() {
+  const url = bookLink.trim();
+  if (!/^https?:\/\//i.test(url)) { bookUpload = { busy: false, msg: "Paste a link starting with http:// or https://", tone: "var(--danger-ink)" }; render(); return; }
+  bookUpload = { busy: true, msg: "Downloading the book…", tone: "var(--muted)" }; render();
+  try {
+    const res = await fetch("/api/cookbooks/from-url", J({ m: "POST", b: { url } }));
+    const r = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(r.error || "That link couldn't be read.");
+    bookLink = "";
+    bookUpload = { busy: false, tone: "var(--text-2)", msg: `“${r.title}” is being read — its recipes appear below as they're found.` };
+  } catch (e) {
+    bookUpload = { busy: false, msg: e.message === "Failed to fetch" ? "No connection — try again when you have signal." : e.message, tone: "var(--danger-ink)" };
+  }
+  await loadCookbooks();
+  render();
+}
+async function startLibrary() {
+  if (!confirm("Add the free recipe library?\n\nThousands of openly licensed recipes from the Wikibooks Cookbook, read into the app over the next few hours. It uses roughly $10–20 of Claude credit, once.")) return;
+  const r = await api("/library/import", { method: "POST" }).catch(() => null);
+  if (!r || r.error) { bookUpload = { busy: false, msg: (r && r.error) || "Couldn't start it.", tone: "var(--danger-ink)" }; }
+  loadCookbooks();
+}
+function libraryCard() {
+  if (!library || !library.can_import || (library.complete && !library.running)) return "";
+  const busy = library.running;
+  return `<div style="margin-bottom:14px;padding:14px;border-radius:14px;border:1px solid var(--accent-soft-border);background:var(--accent-soft)">
+    <div style="font-weight:700;font-size:15px">🌍 The free recipe library</div>
+    <p class="meta" style="margin-top:4px;line-height:1.5">Thousands of recipes from the <b>Wikibooks Cookbook</b> (free to share, CC BY-SA), sorted into books — Soups, Desserts, Mains and more — plus two public-domain classics, <i>The Boston Cooking-School Cook Book</i> and <i>The Virginia Housewife</i>. For everyone on the app; only you see this button.</p>
+    ${busy ? `<p class="meta" style="margin-top:8px">⏳ ${esc(library.stage || "Working")}${library.found ? ` · ${library.fetched ? `${library.fetched} of ` : ""}${library.found} recipes` : ""}…</p>`
+      : `<button class="btn btn-green" id="libraryGo" style="margin-top:10px;width:auto;padding:9px 16px">📚 Add the library</button>
+         <p class="meta" style="margin-top:6px">Reading takes a few hours in the background and about $10–20 of Claude credit, once.</p>`}
+    ${library.error ? `<p class="meta" style="margin-top:6px;color:var(--danger-ink)">${esc(library.error)}</p>` : ""}
+  </div>`;
+}
+
 async function uploadCookbook(file) {
   if (!file) return;
   if (file.size > 60 * 1024 * 1024) { bookUpload = { busy: false, msg: "That file is over 60 MB — too big to send.", tone: "var(--danger-ink)" }; render(); return; }
@@ -1728,13 +1765,14 @@ function booksView() {
       + bookSearchResults.map(r => bookRecipeRow(r, true)).join("");
   }
 
+  html += libraryCard();
   html += cookbooks.map(b => `
     <div class="row" style="display:block;cursor:pointer" data-openbook="${b.id}" role="button">
       <div style="display:flex;align-items:center;gap:12px">
-        <span style="font-size:30px" aria-hidden="true">📕</span>
+        <span style="font-size:30px" aria-hidden="true">${b.is_library ? "📗" : "📕"}</span>
         <span style="flex:1;min-width:0">
           <span class="name" style="font-weight:600;text-transform:none">${esc(b.title)}</span><br>
-          <span class="meta">${b.author ? `${esc(b.author)} · ` : ""}${b.status === "reading" && !b.recipe_count ? "being read" : `${b.recipe_count} recipe${b.recipe_count === 1 ? "" : "s"}`} · added by ${b.is_owner ? "you" : esc(b.added_by_name || "someone")}</span>
+          <span class="meta">${b.author ? `${esc(b.author)} · ` : ""}${b.status === "reading" && !b.recipe_count ? "being read" : `${b.recipe_count} recipe${b.recipe_count === 1 ? "" : "s"}`}${b.is_library ? " · 🌍 free library" : ` · added by ${b.is_owner ? "you" : esc(b.added_by_name || "someone")}`}</span>
         </span>
         ${b.is_owner ? `<button class="ic" data-bookmenu="${b.id}" aria-label="Rename or remove ${esc(b.title)}" title="Rename or remove">⋯</button>` : ""}
       </div>
@@ -1750,6 +1788,11 @@ function booksView() {
       <input id="bookFile" type="file" accept=".epub,.pdf,application/epub+zip,application/pdf" style="display:none" />
       <button class="btn btn-green" id="bookAdd" ${bookUpload.busy ? "disabled" : ""} style="width:auto;padding:10px 18px">${bookUpload.busy ? "Sending…" : "➕ Add a cookbook"}</button>
       <p class="meta" style="margin-top:8px;line-height:1.5">An <b>EPUB</b> or <b>PDF</b> that isn't copy-protected (Kindle books are). Reading takes a few minutes and you can keep using the app. Only the recipes are kept, not the book file.</p>
+      <div style="display:flex;gap:8px;margin-top:10px">
+        <input id="bookLink" value="${esc(bookLink)}" placeholder="…or paste a link to an EPUB or PDF" inputmode="url" autocapitalize="none" autocorrect="off"
+          style="flex:1;min-width:0;padding:9px 12px;border:1px solid var(--border-strong);border-radius:10px;font-size:14px" />
+        <button class="btn btn-sky" id="bookLinkGo" ${bookUpload.busy || !bookLink.trim() ? "disabled" : ""} style="width:auto;padding:0 14px">Add</button>
+      </div>
       ${bookUpload.msg ? `<p class="meta" style="margin-top:8px;color:${bookUpload.tone}">${esc(bookUpload.msg)}</p>` : ""}
     </div>`;
   return html;
@@ -1763,6 +1806,7 @@ function bookView() {
     <div style="margin-bottom:12px">
       <div style="font-size:19px;font-weight:700;color:var(--text-strong)">📕 ${esc(b.title)}</div>
       <p class="meta" style="margin-top:3px">${b.author ? `by ${esc(b.author)} · ` : ""}${b.recipe_count} recipe${b.recipe_count === 1 ? "" : "s"} · ★ = in your recipes</p>
+      ${b.license ? `<p class="meta" style="margin-top:3px;font-size:11px">${esc(b.license)}</p>` : ""}
       ${bookProgress(b)}
     </div>`;
   if (!bookRecipes.length) return html + `<p class="empty">${b.status === "reading" ? "Reading the book — recipes will appear here as they're found." : "No recipes in this book."}</p>`;
@@ -1810,7 +1854,8 @@ function recipeDetailView() {
   return `
     <button class="ic" id="backSaved" style="font-size:14px;margin-bottom:8px">← ${r.is_book_view ? esc(r.book_title) : r.is_public_view ? "public recipes" : "all recipes"}</button>
     ${r.is_public_view ? `<p class="meta" style="margin-bottom:8px">Shared by <strong>${esc(r.owner_username)}</strong></p>` : ""}
-    ${r.is_book_view ? `<p class="meta" style="margin-bottom:8px">📚 From <strong>${esc(r.book_title)}</strong>${r.book_author ? ` by ${esc(r.book_author)}` : ""}${r.chapter ? ` · ${esc(r.chapter)}` : ""}</p>` : ""}
+    ${r.is_book_view ? `<p class="meta" style="margin-bottom:8px">📚 From <strong>${esc(r.book_title)}</strong>${r.book_author ? ` by ${esc(r.book_author)}` : ""}${r.chapter ? ` · ${esc(r.chapter)}` : ""}${
+      r.book_license && r.source_url ? `<br><span style="font-size:11px">Shared under CC BY-SA 4.0 — <a href="${esc(r.source_url)}" target="_blank" rel="noreferrer" style="color:var(--sky-ink)">original page and contributors ↗</a></span>` : ""}</p>` : ""}
     <div class="parsed">
       <div class="parsed-head" style="display:flex;justify-content:space-between;align-items:center">
         <span>${esc(r.title)}</span>
@@ -3555,6 +3600,13 @@ function wire() {
     window.scrollTo(0, 0);
     render(); await loadBookRecipes(); render();
   });
+  const libGo = $("#libraryGo"); if (libGo) libGo.onclick = startLibrary;
+  const bLink = $("#bookLink");
+  if (bLink) {
+    bLink.oninput = () => { bookLink = bLink.value; const go = $("#bookLinkGo"); if (go) go.disabled = bookUpload.busy || !bookLink.trim(); };
+    bLink.onkeydown = e => { if (e.key === "Enter" && bookLink.trim()) addCookbookLink(); };
+  }
+  const bLinkGo = $("#bookLinkGo"); if (bLinkGo) bLinkGo.onclick = addCookbookLink;
   const bBack = $("#bookBack"); if (bBack) bBack.onclick = () => { openBook = null; bookRecipes = []; render(); };
   document.querySelectorAll("[data-bookrecipe]").forEach(el => el.onclick = () => openBookRecipe(el.dataset.bookrecipe));
   document.querySelectorAll("[data-booksort]").forEach(b => b.onclick = () => { bookSort = b.dataset.booksort; render(); });
