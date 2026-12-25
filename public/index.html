@@ -3271,7 +3271,9 @@ function xmasOffer() {
 // ---------- settings ----------
 // Everything about how the app looks and behaves, in one place. Each control
 // applies straight away (setPref), so you see the change as you make it.
+let ownerInfo = null;   // from /api/me: who owns this server, fetched when Settings opens
 function settingsView() {
+  if (!ownerInfo) { ownerInfo = {}; api("/me").then(r => { if (r && !r.error) { ownerInfo = r; if (tab === "settings") render(); } }).catch(() => {}); }
   const seg = (pref, opts) => `<div class="seg" role="group">${opts.map(([v, label]) =>
     `<button data-pref="${pref}" data-val="${v}" class="${prefs[pref] === v ? "on" : ""}" aria-pressed="${prefs[pref] === v}">${label}</button>`).join("")}</div>`;
   const flip = (pref, label, hint) => `
@@ -3354,6 +3356,9 @@ function settingsView() {
     <div class="set-card">
       <h2>Account</h2>
       <p style="font-size:14px">Signed in as <b>${esc(me || "")}</b></p>
+      ${ownerInfo && ownerInfo.owner ? `<p class="meta" style="margin-top:4px">${ownerInfo.is_owner
+        ? "👑 You're this server's owner — the first account created. Only you can add the free recipe library (📚 Cookbooks)."
+        : `👑 This server's owner is <b>${esc(ownerInfo.owner)}</b>.`}</p>` : ""}
       ${backupPanel()}
       <div class="actions" style="margin-top:14px">
         <button class="btn btn-dark" id="resetLook">Reset settings</button>
@@ -4677,7 +4682,7 @@ async function logOut() {
   try { await apiT("/logout", { method: "POST" }); } catch {}
   // Logging out also takes this account's copy off the phone.
   if (me) forgetLocal(me);
-  me = null; list = []; pantry = []; saved = []; outbox = []; walmart = []; wmEdit = null; offline = false; netStatus();
+  me = null; ownerInfo = null; list = []; pantry = []; saved = []; outbox = []; walmart = []; wmEdit = null; offline = false; netStatus();
   const sb = $("#settingsBtn"); if (sb) sb.style.display = "none";
   authMode = "login"; showAuth();
 }

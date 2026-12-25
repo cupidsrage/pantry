@@ -67,6 +67,9 @@ test("library: the owner adds Wikibooks once; books carry licence and every reci
     return { status: r.status, body: await r.json() };
   };
 
+  // Everyone can see who the server's owner is; only the owner is told it's them.
+  assert.deepEqual([(await call(owner, "/me")).body.is_owner, (await call(owner, "/me")).body.owner], [true, "owner"]);
+  assert.deepEqual([(await call(guest, "/me")).body.is_owner, (await call(guest, "/me")).body.owner], [false, "owner"]);
   assert.equal((await call(guest, "/library")).body.can_import, false);
   assert.equal((await call(guest, "/library/import", "POST")).status, 403);
   assert.equal((await call(owner, "/library")).body.can_import, true);
