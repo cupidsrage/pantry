@@ -435,7 +435,11 @@ app.post("/api/logout", (req, res) => {
 app.get("/api/me", (req, res) => {
   if (!req.userId) return res.json({ user: null, needsInvite: !!INVITE_CODE });
   const u = db.prepare("SELECT username FROM users WHERE id=?").get(req.userId);
-  res.json({ user: u ? u.username : null, needsInvite: !!INVITE_CODE });
+  // The server's owner is the first account created (it adopted the data that
+  // came before accounts, and it alone can add the free recipe library).
+  const owner = db.prepare("SELECT id, username FROM users ORDER BY id LIMIT 1").get();
+  res.json({ user: u ? u.username : null, needsInvite: !!INVITE_CODE,
+    owner: owner ? owner.username : null, is_owner: !!owner && owner.id === req.userId });
 });
 
 // ---------- pantry API ----------
