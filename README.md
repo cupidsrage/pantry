@@ -345,6 +345,39 @@ totals, your biggest-spend items, and per-item price changes — compared by uni
 price, so buying two of something doesn't read as a price hike. Items with no
 price are still added to the pantry; they just don't count toward spending.
 
+## Cookbooks
+
+The **📚 Cookbooks** tab holds ebook cookbooks that anyone on the app has
+added, shared with every account. Nothing from them lands in your own recipes
+until you choose it:
+
+- **➕ Add a cookbook** takes an **EPUB** or a **PDF** that isn't
+  copy-protected (Kindle books are, and can't be read). The server reads it in
+  the background — a few minutes for a whole book — and its recipes appear as
+  they're found, in the same shape as a pasted recipe: ingredients with
+  shopping packages, steps, times, nutrition. Only the recipes are kept; the
+  book file itself is never stored.
+- **Browse** a book in its own order under its chapters, A–Z, or by what you
+  can make from your pantry; **search** every book at once by dish or
+  ingredient.
+- **Open** any recipe to scale it, add what's missing to the list, or cook it
+  step by step — straight from the book.
+- **★ Save to my recipes** copies it into your own Saved recipes, where you can
+  plan it, share it or change it like any other. Saving twice doesn't make a
+  second copy, and a ★ marks the ones you've saved.
+- Whoever added a book can rename it or remove it for everyone; copies people
+  saved stay theirs.
+
+How it's built: `lib/cookbook.js` opens the EPUB (a zip of web pages, read in
+the book's own order), turns each page into text that keeps headings and
+ingredient lists, and cuts the book into ~14,000-character parts, at headings
+where it can. A PDF is cut into 10-page parts that overlap by a page, so a
+recipe running over a page break is seen whole. Parts are stored in the
+database and read one at a time by Claude (`TEXT_MODEL`), so a restart resumes
+where it stopped; a part whose recipes don't fit in one reply is halved and
+read again, a failed part is retried, and a recipe read twice keeps its fuller
+reading. Reading a typical cookbook costs around a dollar of Claude usage (a long PDF a little more); it is read once, however many people use it.
+
 ## Look & settings
 
 The ⚙️ button beside the title opens **Settings**, where each choice applies as
