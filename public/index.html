@@ -1208,7 +1208,7 @@ async function loadPublicRecipes() {
 // When one is opened, estimate its times once in the background and show them.
 async function ensureRecipeTimes() {
   const r = viewing;
-  if (!r || !r.id) return;
+  if (!r || !r.id || r.is_book_view || r.is_public_view) return; // only your own recipes can be updated
   if ((r.prep_min || 0) > 0 || (r.cook_min || 0) > 0) return; // already has times
   if (!(r.steps && r.steps.length) && !(r.ingredients && r.ingredients.length)) return;
   const est = await api(`/recipes/${r.id}/estimate-time`, { method: "POST" });
@@ -1264,6 +1264,7 @@ function goTab(key) {
   if (tab === "plan") { planAddDay = null; loadMeals(); }
   else if (tab === "saved") { refresh(); }
   else if (tab === "public") { loadPublicRecipes(); }
+  else if (tab === "books") { openBook = null; loadCookbooks(); }
   else render();
 }
 // The tab the app opens on: the one chosen in Settings, or the last one used.
@@ -1285,6 +1286,7 @@ function render() {
     tab === "pantry" ? pantryView() :
     tab === "plan" ? planView() :
     tab === "public" ? publicView() :
+    tab === "books" ? booksView() :
     savedView());
   // Pinned to the screen, so outside the zoomed column (see the CSS on .wrap).
   $("#overlays").innerHTML = lightboxHtml() + timerWidget();
@@ -1314,6 +1316,7 @@ function renderKeepingSearch(boxId, listId, focusBack) {
 const renderPicker = (focusSearch) => renderKeepingSearch("planSearch", "planPickList", focusSearch);
 const renderSaved = (focusSearch) => renderKeepingSearch("savedSearch", null, focusSearch);
 const renderPublic = (focusSearch) => renderKeepingSearch("publicSearch", null, focusSearch);
+const renderBooks = (focusSearch) => renderKeepingSearch("bookSearch", null, focusSearch);
 
 // Full-screen image overlay. Empty string when nothing is zoomed.
 function lightboxHtml() {
@@ -1616,6 +1619,173 @@ function publicView() {
   }).join("");
 }
 
+// ---------- cookbooks ----------
+// Ebook cookbooks anyone on the app has added, read into recipes by the server
+// (see "cookbooks" in server.js). They're shared, but nothing lands in your own
+// recipes until you press "Save to my recipes" on one.
+let cookbooks = [], openBook = null, bookRecipes = [], bookSort = "book", bookFilter = "";
+let bookSearch = "", bookSearchResults = null, bookSearchTimer = null;
+let bookUpload = { busy: false, msg: "", tone: "var(--muted)" }, bookPoll = null;
+
+async function loadCookbooks() {
+  const r = await api("/cookbooks").catch(() => null);
+  if (!Array.isArray(r)) { if (r && r.error) showAuth(); return; }
+  cookbooks = r;
+  if (openBook) {
+    const fresh = cookbooks.find(b => b.id === openBook.id);
+    if (!fresh) { openBook = null; bookRecipes = []; }
+    else {
+      const grew = fresh.recipe_count !== openBook.recipe_count;
+      openBook = fresh;
+      if (grew) await loadBookRecipes();
+    }
+  }
+  // The "being read" note goes once nothing is being read any more.
+  if (bookUpload.tone === "var(--text-2)" && !cookbooks.some(b => b.status === "reading")) bookUpload = { busy: false, msg: "", tone: "" };
+  // Books still being read: look again shortly, while this tab is open.
+  clearTimeout(bookPoll);
+  if (cookbooks.some(b => b.status === "reading"))
+    bookPoll = setTimeout(() => { if (tab === "books" && !viewing) loadCookbooks(); }, 6000);
+  if (tab === "books" && !viewing && !busyTyping()) render();
+}
+async function loadBookRecipes() {
+  if (!openBook) return;
+  const r = await api(`/cookbooks/${openBook.id}/recipes`).catch(() => null);
+  bookRecipes = Array.isArray(r) ? r : [];
+}
+async function openBookRecipe(id) {
+  const r = await api(`/cookbook-recipes/${id}`).catch(() => null);
+  if (!r || r.error) { err = (r && r.error) || "Couldn't open that recipe."; render(); return; }
+  viewing = r; servings = 1; cookStep = -1; showPhotos = false; shareOpen = false; err = "";
+  window.scrollTo(0, 0);
+  render();
+}
+async function uploadCookbook(file) {
+  if (!file) return;
+  if (file.size > 60 * 1024 * 1024) { bookUpload = { busy: false, msg: "That file is over 60 MB — too big to send.", tone: "var(--danger-ink)" }; render(); return; }
+  bookUpload = { busy: true, msg: `Sending “${file.name}”…`, tone: "var(--muted)" }; render();
+  try {
+    const res = await fetch("/api/cookbooks", { method: "POST", body: file,
+      headers: { "content-type": "application/octet-stream", "x-filename": encodeURIComponent(file.name) } });
+    const r = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(r.error || "The server couldn't take that file.");
+    bookUpload = { busy: false, tone: "var(--text-2)", done: false,
+      msg: `“${r.title}” is being read — its recipes appear below as they're found. You can keep using the app.` };
+  } catch (e) {
+    bookUpload = { busy: false, msg: e.message === "Failed to fetch" ? "No connection — try again when you have signal." : e.message, tone: "var(--danger-ink)" };
+  }
+  await loadCookbooks();
+  render();
+}
+
+function bookProgress(b) {
+  if (b.status === "reading") {
+    const pct = b.parts_total ? Math.round((b.parts_done / b.parts_total) * 100) : 0;
+    return `<div style="margin-top:8px">
+      <div style="height:5px;background:var(--border);border-radius:3px;overflow:hidden"><div style="height:100%;width:${pct}%;background:var(--accent)"></div></div>
+      <div class="meta" style="margin-top:4px">📖 Reading… ${pct}%${b.recipe_count ? ` · ${b.recipe_count} recipe${b.recipe_count === 1 ? "" : "s"} so far` : ""}</div></div>`;
+  }
+  if (b.status === "failed") return `<div class="meta" style="margin-top:6px;color:var(--danger-ink)">${esc(b.error || "This book couldn't be read.")}
+      ${b.parts_failed ? ` <button class="ic link" data-bookretry="${b.id}" style="color:var(--sky-ink);font-size:12px">Try again</button>` : ""}</div>`;
+  return b.parts_failed ? `<div class="meta" style="margin-top:4px">${b.parts_failed} part${b.parts_failed === 1 ? "" : "s"} couldn't be read
+      <button class="ic link" data-bookretry="${b.id}" style="color:var(--sky-ink);font-size:12px">Try again</button></div>` : "";
+}
+
+function bookRecipeRow(r, showBook) {
+  const cov = recipeCoverage(r);
+  const makeable = cov.total > 0 && cov.have === cov.total;
+  const bits = [showBook ? `📚 ${esc(r.book_title)}` : "", `${(r.ingredients || []).length} ingredients`,
+    (r.prep_min || r.cook_min) ? minutesToText((r.prep_min || 0) + (r.cook_min || 0)) : "",
+    makeable ? `<span style="font-weight:600;color:var(--accent-ink)">✓ can make</span>` : cov.total ? `${cov.have}/${cov.total} on hand` : ""].filter(Boolean);
+  return `<div class="row" data-bookrecipe="${r.id}" style="cursor:pointer" role="button">
+    <span style="flex:1;min-width:0">
+      <span class="name">${esc(r.title)}</span><br>
+      <span class="meta">${bits.join(" · ")}</span>
+    </span>
+    ${r.saved_id ? `<span title="In your recipes" style="color:var(--accent-ink);font-size:16px">★</span>` : ""}
+    <span class="meta" aria-hidden="true">›</span>
+  </div>`;
+}
+
+function booksView() {
+  if (viewing) return recipeDetailView();
+  if (openBook) return bookView();
+  const searchBox = `<div style="position:relative;display:flex;align-items:center;margin-bottom:12px">
+      <input id="bookSearch" value="${esc(bookSearch)}" placeholder="Search every cookbook — a dish or an ingredient…"
+        autocapitalize="none" autocorrect="off"
+        style="width:100%;padding:10px 32px 10px 12px;border:1px solid var(--border-strong);border-radius:10px;font-size:14px" />
+      ${bookSearch ? `<button id="bookSearchClear" title="Clear search" style="position:absolute;right:7px;border:0;background:var(--border);color:var(--text-2);width:22px;height:22px;border-radius:50%;cursor:pointer;font-size:12px">✕</button>` : ""}
+    </div>`;
+  let html = `<div style="margin-bottom:12px">
+      <div style="font-size:17px;font-weight:700">📚 ${G("The tomes", "Cookbooks", "Storybooks")}</div>
+      <p class="meta" style="margin-top:3px">Shared with everyone on the app. Browse and cook from any of them — and ★ save the recipes you like to your own.</p>
+    </div>` + (cookbooks.length ? searchBox : "");
+
+  if (bookSearch.trim().length >= 2) {
+    if (bookSearchResults === null) return html + `<p class="empty">Searching…</p>`;
+    if (!bookSearchResults.length) return html + `<p class="empty">No cookbook recipes match “${esc(bookSearch)}”.</p>`;
+    return html + `<p class="meta" style="text-align:right;margin-bottom:6px">${bookSearchResults.length}${bookSearchResults.length === 100 ? "+" : ""} found</p>`
+      + bookSearchResults.map(r => bookRecipeRow(r, true)).join("");
+  }
+
+  html += cookbooks.map(b => `
+    <div class="row" style="display:block;cursor:pointer" data-openbook="${b.id}" role="button">
+      <div style="display:flex;align-items:center;gap:12px">
+        <span style="font-size:30px" aria-hidden="true">📕</span>
+        <span style="flex:1;min-width:0">
+          <span class="name" style="font-weight:600;text-transform:none">${esc(b.title)}</span><br>
+          <span class="meta">${b.author ? `${esc(b.author)} · ` : ""}${b.status === "reading" && !b.recipe_count ? "being read" : `${b.recipe_count} recipe${b.recipe_count === 1 ? "" : "s"}`} · added by ${b.is_owner ? "you" : esc(b.added_by_name || "someone")}</span>
+        </span>
+        ${b.is_owner ? `<button class="ic" data-bookmenu="${b.id}" aria-label="Rename or remove ${esc(b.title)}" title="Rename or remove">⋯</button>` : ""}
+      </div>
+      ${bookProgress(b)}
+      ${bookMenuOpen === b.id ? `<div style="display:flex;gap:8px;margin-top:10px">
+          <button class="btn btn-dark" data-bookrename="${b.id}" style="width:auto;padding:7px 12px;font-size:13px">✏️ Rename</button>
+          <button class="btn btn-dark" data-bookdelete="${b.id}" style="width:auto;padding:7px 12px;font-size:13px;color:var(--danger-ink)">🗑 Remove for everyone</button>
+        </div>` : ""}
+    </div>`).join("");
+  if (!cookbooks.length) html += `<p class="empty" style="padding:24px 0">No cookbooks yet. Add the first one below.</p>`;
+
+  html += `<div style="margin-top:16px;padding:14px;border:1px dashed var(--border-strong);border-radius:14px;text-align:center">
+      <input id="bookFile" type="file" accept=".epub,.pdf,application/epub+zip,application/pdf" style="display:none" />
+      <button class="btn btn-green" id="bookAdd" ${bookUpload.busy ? "disabled" : ""} style="width:auto;padding:10px 18px">${bookUpload.busy ? "Sending…" : "➕ Add a cookbook"}</button>
+      <p class="meta" style="margin-top:8px;line-height:1.5">An <b>EPUB</b> or <b>PDF</b> that isn't copy-protected (Kindle books are). Reading takes a few minutes and you can keep using the app. Only the recipes are kept, not the book file.</p>
+      ${bookUpload.msg ? `<p class="meta" style="margin-top:8px;color:${bookUpload.tone}">${esc(bookUpload.msg)}</p>` : ""}
+    </div>`;
+  return html;
+}
+let bookMenuOpen = null;
+
+function bookView() {
+  const b = openBook;
+  const seg = (k, label) => `<button data-booksort="${k}" class="${bookSort === k ? "on" : ""}" aria-pressed="${bookSort === k}">${label}</button>`;
+  let html = `<button class="ic" id="bookBack" style="font-size:14px;margin-bottom:8px">← all cookbooks</button>
+    <div style="margin-bottom:12px">
+      <div style="font-size:19px;font-weight:700;color:var(--text-strong)">📕 ${esc(b.title)}</div>
+      <p class="meta" style="margin-top:3px">${b.author ? `by ${esc(b.author)} · ` : ""}${b.recipe_count} recipe${b.recipe_count === 1 ? "" : "s"} · ★ = in your recipes</p>
+      ${bookProgress(b)}
+    </div>`;
+  if (!bookRecipes.length) return html + `<p class="empty">${b.status === "reading" ? "Reading the book — recipes will appear here as they're found." : "No recipes in this book."}</p>`;
+  html += `<input id="bookFilter" value="${esc(bookFilter)}" placeholder="Find in this book…" autocapitalize="none" autocorrect="off"
+      style="width:100%;padding:9px 12px;border:1px solid var(--border-strong);border-radius:10px;font-size:14px;margin-bottom:8px" />
+    <div class="seg" style="margin-bottom:12px">${seg("book", "📖 Book order")}${seg("az", "A–Z")}${seg("canmake", "✓ Can make")}</div>`;
+  let rows = bookRecipes.filter(r => recipeMatch(r, bookFilter).hit);
+  const frac = (r) => { const c = recipeCoverage(r); return c.total ? c.have / c.total : 0; };
+  if (bookSort === "az") rows = [...rows].sort((a, b) => a.title.localeCompare(b.title));
+  if (bookSort === "canmake") rows = [...rows].sort((a, b) => (frac(b) - frac(a)) || a.title.localeCompare(b.title));
+  if (!rows.length) return html + `<p class="empty">Nothing in this book matches “${esc(bookFilter)}”.</p>`;
+  if (bookSort !== "book") return html + rows.map(r => bookRecipeRow(r, false)).join("");
+  // In book order, under the book's own chapter headings.
+  let last = null;
+  for (const r of rows) {
+    if (r.chapter && r.chapter !== last && !/^pages \d/.test(r.chapter))
+      html += `<div class="meta" style="font-weight:600;letter-spacing:.04em;margin:14px 0 6px">${esc(r.chapter.toUpperCase())}</div>`;
+    last = r.chapter;
+    html += bookRecipeRow(r, false);
+  }
+  return html;
+}
+
 // Render a per-serving nutrition panel from a nutrition object.
 function nutritionBlock(n) {
   if (!n || (!n.calories && !n.protein && !n.carbs && !n.fat)) return "";
@@ -1638,8 +1808,9 @@ function recipeDetailView() {
   const photos = r.photos || [];
   const hasPdf = photos.some(p => typeof p === "string" && p.startsWith("data:application/pdf"));
   return `
-    <button class="ic" id="backSaved" style="font-size:14px;margin-bottom:8px">← ${r.is_public_view ? "public recipes" : "all recipes"}</button>
+    <button class="ic" id="backSaved" style="font-size:14px;margin-bottom:8px">← ${r.is_book_view ? esc(r.book_title) : r.is_public_view ? "public recipes" : "all recipes"}</button>
     ${r.is_public_view ? `<p class="meta" style="margin-bottom:8px">Shared by <strong>${esc(r.owner_username)}</strong></p>` : ""}
+    ${r.is_book_view ? `<p class="meta" style="margin-bottom:8px">📚 From <strong>${esc(r.book_title)}</strong>${r.book_author ? ` by ${esc(r.book_author)}` : ""}${r.chapter ? ` · ${esc(r.chapter)}` : ""}</p>` : ""}
     <div class="parsed">
       <div class="parsed-head" style="display:flex;justify-content:space-between;align-items:center">
         <span>${esc(r.title)}</span>
@@ -1711,8 +1882,11 @@ function recipeDetailView() {
           <button class="btn btn-sky" id="rToListAll">Add all → List</button>
         </div>
         <button class="btn btn-dark" id="rCook" style="margin-top:8px">Cooked it → subtract stock</button>
-        ${r.is_public_view ? "" : `<button class="btn" id="publicToggle" style="margin-top:8px;background:${r.is_public ? "var(--accent-soft)" : "var(--border)"};color:${r.is_public ? "var(--accent-ink)" : "var(--chip-ink)"}">${r.is_public ? "🌐 Public · make private" : "🔒 Private · make public"}</button>`}
-        ${r.is_public_view ? "" : shareOpen ? `
+        ${r.is_book_view ? (r.saved_id
+          ? `<button class="btn" id="bookOpenSaved" style="margin-top:8px;background:var(--accent-soft);color:var(--accent-ink)">✓ In your recipes · open it</button>`
+          : `<button class="btn btn-green" id="bookSave" style="margin-top:8px">★ Save to my recipes</button>`) : ""}
+        ${r.is_public_view || r.is_book_view ? "" : `<button class="btn" id="publicToggle" style="margin-top:8px;background:${r.is_public ? "var(--accent-soft)" : "var(--border)"};color:${r.is_public ? "var(--accent-ink)" : "var(--chip-ink)"}">${r.is_public ? "🌐 Public · make private" : "🔒 Private · make public"}</button>`}
+        ${r.is_public_view || r.is_book_view ? "" : shareOpen ? `
           <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
             <div class="meta" style="font-weight:600;margin-bottom:6px">Share this recipe with another account</div>
             <div style="display:flex;gap:8px">
@@ -3371,6 +3545,65 @@ function wire() {
     ensureRecipeTimes();
   });
   document.querySelectorAll("[data-pubsort]").forEach(b => b.onclick = () => { publicSort = b.dataset.pubsort; render(); });
+  // cookbooks
+  const bAdd = $("#bookAdd"), bFile = $("#bookFile");
+  if (bAdd && bFile) { bAdd.onclick = () => bFile.click(); bFile.onchange = () => { uploadCookbook(bFile.files && bFile.files[0]); bFile.value = ""; }; }
+  document.querySelectorAll("[data-openbook]").forEach(el => el.onclick = async (e) => {
+    if (e.target.closest("[data-bookmenu],[data-bookrename],[data-bookdelete],[data-bookretry]")) return;
+    openBook = cookbooks.find(b => b.id === +el.dataset.openbook) || null;
+    bookFilter = ""; bookSort = "book"; bookRecipes = []; bookMenuOpen = null;
+    window.scrollTo(0, 0);
+    render(); await loadBookRecipes(); render();
+  });
+  const bBack = $("#bookBack"); if (bBack) bBack.onclick = () => { openBook = null; bookRecipes = []; render(); };
+  document.querySelectorAll("[data-bookrecipe]").forEach(el => el.onclick = () => openBookRecipe(el.dataset.bookrecipe));
+  document.querySelectorAll("[data-booksort]").forEach(b => b.onclick = () => { bookSort = b.dataset.booksort; render(); });
+  const bFilt = $("#bookFilter"); if (bFilt) bFilt.oninput = () => { bookFilter = bFilt.value; renderKeepingSearch("bookFilter", null, true); };
+  const bSearch = $("#bookSearch");
+  if (bSearch) bSearch.oninput = () => {
+    bookSearch = bSearch.value; bookSearchResults = null;
+    clearTimeout(bookSearchTimer);
+    const q = bookSearch.trim();
+    if (q.length >= 2) bookSearchTimer = setTimeout(async () => {
+      const r = await api(`/cookbook-search?q=${encodeURIComponent(q)}`).catch(() => []);
+      if (bookSearch.trim() === q) { bookSearchResults = Array.isArray(r) ? r : []; renderBooks(document.activeElement && document.activeElement.id === "bookSearch"); }
+    }, 300);
+    renderBooks(true);
+  };
+  const bClear = $("#bookSearchClear"); if (bClear) bClear.onclick = () => { bookSearch = ""; bookSearchResults = null; renderBooks(true); };
+  document.querySelectorAll("[data-bookmenu]").forEach(b => b.onclick = () => { bookMenuOpen = bookMenuOpen === +b.dataset.bookmenu ? null : +b.dataset.bookmenu; render(); });
+  document.querySelectorAll("[data-bookrename]").forEach(b => b.onclick = async () => {
+    const book = cookbooks.find(x => x.id === +b.dataset.bookrename); if (!book) return;
+    const title = prompt("Cookbook title", book.title); if (title === null || !title.trim()) return;
+    const author = prompt("Author (optional)", book.author || ""); if (author === null) return;
+    await api(`/cookbooks/${book.id}`, J({ m: "PATCH", b: { title, author } }));
+    bookMenuOpen = null; loadCookbooks();
+  });
+  document.querySelectorAll("[data-bookdelete]").forEach(b => b.onclick = async () => {
+    const book = cookbooks.find(x => x.id === +b.dataset.bookdelete); if (!book) return;
+    if (!confirm(`Remove “${book.title}” for everyone? Recipes people saved to their own recipes stay theirs.`)) return;
+    await api(`/cookbooks/${book.id}`, { method: "DELETE" });
+    bookMenuOpen = null; loadCookbooks();
+  });
+  document.querySelectorAll("[data-bookretry]").forEach(b => b.onclick = async () => {
+    await api(`/cookbooks/${b.dataset.bookretry}/retry`, { method: "POST" }); loadCookbooks();
+  });
+  const bSave = $("#bookSave"); if (bSave) bSave.onclick = async () => {
+    bSave.disabled = true;
+    const r = await api(`/cookbook-recipes/${viewing.id}/save`, { method: "POST" }).catch(() => null);
+    if (!r || r.error) { err = (r && r.error) || "Couldn't save it — check your connection."; render(); return; }
+    viewing.saved_id = r.id;
+    const row = bookRecipes.find(x => x.id === viewing.id); if (row) row.saved_id = r.id;
+    if (bookSearchResults) { const s2 = bookSearchResults.find(x => x.id === viewing.id); if (s2) s2.saved_id = r.id; }
+    buzz(); refresh();
+  };
+  const bOpenSaved = $("#bookOpenSaved"); if (bOpenSaved) bOpenSaved.onclick = async () => {
+    const id = viewing.saved_id;
+    const r = await api(`/recipes/${id}`).catch(() => null);
+    if (!r || r.error) { err = "That saved copy is gone."; render(); return; }
+    tab = "saved"; viewing = r; servings = 1; cookStep = -1; syncTabs(); window.scrollTo(0, 0); render();
+  };
+
   const pbs = $("#publicSearch");
   if (pbs) pbs.oninput = () => { publicSearch = pbs.value; renderPublic(true); };
   const pbc = $("#publicSearchClear"); if (pbc) pbc.onclick = () => { publicSearch = ""; renderPublic(true); };
@@ -3488,8 +3721,9 @@ function wire() {
   const next = $("#nextStep"); if (next) next.onclick = () => { cookStep = Math.min(viewing.steps.length - 1, cookStep + 1); render(); };
   const fin = $("#finishCook"); if (fin) fin.onclick = async () => {
     await cook(scaleItems());
-    cookStep = -1; viewing = null; servings = 1; tab = "saved";
-    document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === "saved"));
+    const fromBook = viewing && viewing.is_book_view;
+    cookStep = -1; viewing = null; servings = 1; tab = fromBook ? "books" : "saved";
+    syncTabs();
     render();
   };
 
@@ -4301,6 +4535,7 @@ async function startApp(user) {
   loadTtsStatus().then(() => { if (cookingNow) render(); });  // is the natural voice on?
   restoreCookAlong();                                       // ditto: dinner may already be in progress
   if (tab === "public") loadPublicRecipes();
+  if (tab === "books") loadCookbooks();
 }
 
 async function boot() {

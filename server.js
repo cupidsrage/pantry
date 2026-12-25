@@ -18,6 +18,9 @@ import { findDuplicateRecipe, waterFromSteps } from "./lib/recipes.js";
 import { expiryDigest, DIGEST_HOUR } from "./lib/waste.js";
 import { readBackup, planRestore, describeRestore, BACKUP_VERSION } from "./lib/backup.js";
 import { cleanOps } from "./lib/offline.js";
+import { parseEpub, splitIntoParts, halve, titleKey, fuller, usableRecipe, pdfRanges, MAX_PARTS } from "./lib/cookbook.js";
+import { unzipSync } from "fflate";
+import { PDFDocument } from "pdf-lib";
 import { speakable } from "./lib/speech.js";
 import { readWalmartLink, resolveShortLink, productKey } from "./lib/walmart.js";
 
@@ -155,6 +158,45 @@ db.exec(`
     cook_date TEXT DEFAULT '',   -- on a leftover night, the day it was cooked
     created INTEGER NOT NULL
   );
+  -- Cookbooks everyone on the server can browse (see "cookbooks" below). The
+  -- book is read in parts, kept in cookbook_parts until read so a restart
+  -- picks up where it left off; the original file itself is never stored.
+  CREATE TABLE IF NOT EXISTS cookbooks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    author TEXT DEFAULT '',
+    added_by INTEGER NOT NULL,
+    created INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'reading',   -- reading | ready | failed
+    parts_total INTEGER NOT NULL DEFAULT 0,
+    parts_done INTEGER NOT NULL DEFAULT 0,
+    parts_failed INTEGER NOT NULL DEFAULT 0,
+    error TEXT DEFAULT ''
+  );
+  CREATE TABLE IF NOT EXISTS cookbook_parts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cookbook_id INTEGER NOT NULL,
+    seq REAL NOT NULL,            -- reading order; a halved part slots in between
+    chapter TEXT DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'text',   -- text | pdf (base64 of a few pages)
+    body TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'todo',  -- todo | done | failed
+    tries INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS cookbook_recipes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cookbook_id INTEGER NOT NULL,
+    seq REAL NOT NULL,            -- order in the book
+    chapter TEXT DEFAULT '',
+    title TEXT NOT NULL,
+    title_key TEXT NOT NULL,
+    ingredients TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    nutrition TEXT DEFAULT '',
+    prep_min INTEGER DEFAULT 0,
+    cook_min INTEGER DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS cookbook_recipes_book ON cookbook_recipes(cookbook_id, seq);
   CREATE TABLE IF NOT EXISTS walmart_items (
     user_id INTEGER NOT NULL,
     key TEXT NOT NULL,           -- productKey(name): what a list item is matched by
@@ -287,6 +329,8 @@ function migrate() {
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS list_client_id ON list(user_id, client_id) WHERE client_id <> ''`);
   // list: the store section someone moved an item to; '' = use the guess from lib/aisles.js
   if (!columns("list").includes("section")) db.exec(`ALTER TABLE list ADD COLUMN section TEXT DEFAULT ''`);
+  // recipes: the cookbook recipe a saved recipe was copied from, if any
+  if (!columns("recipes").includes("from_book_recipe")) db.exec(`ALTER TABLE recipes ADD COLUMN from_book_recipe INTEGER DEFAULT 0`);
 }
 migrate();
 backfillWater();
@@ -554,9 +598,21 @@ function mediaBlock(data, mediaType) {
 }
 
 async function callClaude(prompt, maxTokens = 1500, model = TEXT_MODEL) {
+  const { text, stop } = await callClaudeFull(prompt, maxTokens, model);
+  if (!text) {
+    console.error("Anthropic returned no text. stop_reason:", stop);
+    if (stop === "max_tokens") throw new Error("max_tokens");
+  }
+  return text;
+}
+
+// The same call, also saying why the reply ended — a cookbook part whose
+// recipes didn't all fit ("max_tokens") is split in two and read again.
+async function callClaudeFull(prompt, maxTokens = 1500, model = TEXT_MODEL) {
   // prompt is either a string (text only) or an array of content blocks (for images);
   // the Anthropic API accepts either directly as the message content.
-  const r = await fetch("https://api.anthropic.com/v1/messages", {
+  const base = (process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/$/, "");
+  const r = await fetch(`${base}/v1/messages`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -588,11 +644,7 @@ async function callClaude(prompt, maxTokens = 1500, model = TEXT_MODEL) {
     `session $${sessionCost.toFixed(4)} over ${sessionCalls} call(s)`
   );
   const text = (data.content || []).filter((i) => i.type === "text").map((i) => i.text).join("");
-  if (!text) {
-    console.error("Anthropic returned no text. stop_reason:", data.stop_reason);
-    if (data.stop_reason === "max_tokens") throw new Error("max_tokens");
-  }
-  return text;
+  return { text, stop: data.stop_reason };
 }
 
 // strip a fetched HTML page down to readable text for the model
@@ -749,8 +801,10 @@ function extractRecipeJsonLd(html) {
 // Compact output keys keep the model's response small (output tokens cost 5x input).
 // Keys: n=name, q=use_qty, u=use_unit, b=base_unit, ub=use_base, pl=pkg_label, pb=pkg_base
 // srv=servings the recipe makes, cal/pro/carb/fat = per-serving nutrition estimate
-const PARSE_PROMPT = (recipeText, includeSteps) => `Extract this recipe as MINIFIED JSON. Return ONLY the JSON, no prose, no markdown, no whitespace/newlines between tokens.
-Shape: {"t":title,"srv":servings,"cal":kcal,"pro":g,"carb":g,"fat":g,"prep":min,"cook":min,"i":[{"n":name,"q":use_qty,"u":unit,"b":base_unit,"ub":use_base,"pl":pkg_label,"pb":pkg_base}]${includeSteps ? ',"s":[step,...]' : ""}}
+// The recipe format every reader asks for: the compact shape and what each
+// field means. Shared by one recipe (PARSE_PROMPT) and a whole cookbook
+// (BOOK_PROMPT), so a recipe from a book comes out exactly like one pasted in.
+const RECIPE_SPEC = (includeSteps) => `Shape: {"t":title,"srv":servings,"cal":kcal,"pro":g,"carb":g,"fat":g,"prep":min,"cook":min,"i":[{"n":name,"q":use_qty,"u":unit,"b":base_unit,"ub":use_base,"pl":pkg_label,"pb":pkg_base}]${includeSteps ? ',"s":[step,...]' : ""}}
 Field meaning:
 - srv: how many servings the recipe makes (estimate a sensible number if not stated)
 - cal/pro/carb/fat: estimated nutrition PER SERVING — calories (kcal), protein (g), carbs (g), fat (g), whole numbers
@@ -762,7 +816,10 @@ Field meaning:
 - ub: q converted to b (1 tbsp flour=8 g; 2 cloves garlic=2 count; 1 lemon=1 count)
 - pl: what you buy ("5 lb bag","head","bunch","1 lb","stick","each")
 - pb: amount of b in ONE package (5 lb bag flour=2265; head garlic=10; bunch parsley=30; lemon=1; stick butter=113)
-${includeSteps ? "- s: ordered cooking steps, each a short plain sentence\n" : ""}Rules: realistic US package sizes. Whole items sold individually -> b "count", pb 1, pl "each". Garlic -> count in cloves, head ~10. Combine duplicates. Include water like any other ingredient (b "ml", pl "tap", pb 1000). Skip only plain salt/pepper "to taste". Nutrition and times are reasonable estimates, not lab values. Ignore any site navigation/ads/reviews in the text. If no recipe found, return {"t":"","i":[]}.
+${includeSteps ? "- s: ordered cooking steps, each a short plain sentence\n" : ""}Rules: realistic US package sizes. Whole items sold individually -> b "count", pb 1, pl "each". Garlic -> count in cloves, head ~10. Combine duplicates. Include water like any other ingredient (b "ml", pl "tap", pb 1000). Skip only plain salt/pepper "to taste". Nutrition and times are reasonable estimates, not lab values.`;
+
+const PARSE_PROMPT = (recipeText, includeSteps) => `Extract this recipe as MINIFIED JSON. Return ONLY the JSON, no prose, no markdown, no whitespace/newlines between tokens.
+${RECIPE_SPEC(includeSteps)} Ignore any site navigation/ads/reviews in the text. If no recipe found, return {"t":"","i":[]}.
 
 RECIPE:
 ${recipeText}`;
@@ -1301,6 +1358,292 @@ app.post("/api/recipes", requireAuth, (req, res) => {
 app.delete("/api/recipes/:id", requireAuth, (req, res) => {
   db.prepare("DELETE FROM recipes WHERE id=? AND user_id=?").run(req.params.id, req.userId);
   res.json({ ok: true });
+});
+
+// ---------- cookbooks ----------
+// Anyone signed in can add an ebook cookbook (EPUB, or a PDF that isn't
+// copy-protected). The server reads it in the background, a part at a time,
+// with the same recipe format as a pasted recipe, and keeps only the recipes:
+// the book file is never stored. Every account can browse, search and cook
+// from every cookbook; "Save to my recipes" copies one into their own book.
+const BOOK_PROMPT = (bookTitle, note) => `This is part of the cookbook "${bookTitle}". Extract EVERY complete recipe in it as MINIFIED JSON. Return ONLY the JSON, no prose, no markdown, no whitespace/newlines between tokens.
+Return {"r":[recipe,...]} where each recipe has this shape:
+${RECIPE_SPEC(true)}
+Book rules:
+- Keep the book's recipe titles and the order they appear in.
+- Steps follow the book's method, lightly shortened; keep its times and temperatures.
+- Skip a recipe whose ingredients or method are cut off at the very start or end of this part — it is read whole in the next or previous part.
+- Skip everything that isn't a recipe: introductions, stories, tips, indexes, tables of contents, menus that only list other recipes.
+- A sub-recipe printed inside another (a sauce or dough) stays part of that recipe.
+- Also give each recipe "ch": the book's chapter or section it sits under ("Soups", "Weeknight Dinners"), or "" if there is none.
+If there are no complete recipes, return {"r":[]}.
+${note}`;
+
+const BOOK_MAX_TOKENS = 16000;
+const toB64 = (u8) => Buffer.from(u8).toString("base64");
+
+// Read one part of a book. Returns the recipes found, or { tooBig: true } when
+// they didn't all fit in one reply (the caller halves the part and tries again).
+async function readBookPart(book, part) {
+  const content = part.kind === "pdf"
+    ? [mediaBlock(part.body, "application/pdf"), { type: "text", text: BOOK_PROMPT(book.title, "(the pages are in the attached PDF)") }]
+    : BOOK_PROMPT(book.title, `\nBOOK TEXT${part.chapter ? ` (chapter: ${part.chapter})` : ""}:\n${part.body}`);
+  const { text, stop } = await callClaudeFull(content, BOOK_MAX_TOKENS, TEXT_MODEL);
+  if (stop === "max_tokens") return { tooBig: true };
+  const raw = (text || "").replace(/```json|```/g, "").trim();
+  let obj;
+  try { obj = JSON.parse(raw); }
+  catch {
+    const f = raw.indexOf("{"), l = raw.lastIndexOf("}");
+    obj = JSON.parse(raw.slice(f, l + 1)); // throws: counts as a failed try
+  }
+  const list = Array.isArray(obj.r) ? obj.r : [];
+  return { recipes: list.map((x) => ({ ...expandParsed(x, []), chapter: typeof x.ch === "string" ? x.ch.trim().slice(0, 120) : "" }))
+    .filter(usableRecipe) };
+}
+
+// Split a part in two (text at a heading or paragraph; PDF by pages).
+async function halvePart(part) {
+  if (part.kind === "text") return halve(part.body).map((body) => ({ ...part, body }));
+  const src = await PDFDocument.load(Buffer.from(part.body, "base64"));
+  const n = src.getPageCount();
+  if (n < 2) return null;
+  const halves = [];
+  for (const [a, b] of [[0, Math.ceil(n / 2)], [Math.ceil(n / 2) - 1, n]]) {
+    const out = await PDFDocument.create();
+    const pages = await out.copyPages(src, Array.from({ length: b - a }, (_, i) => a + i));
+    pages.forEach((pg) => out.addPage(pg));
+    halves.push({ ...part, body: toB64(await out.save()) });
+  }
+  return halves;
+}
+
+// Keep a recipe from a part: a second reading of the same title (overlapping
+// PDF pages, a recipe printed twice) keeps whichever reading is fuller.
+function storeBookRecipe(bookId, seq, chapter, r) {
+  const key = titleKey(r.title);
+  const prev = db.prepare("SELECT * FROM cookbook_recipes WHERE cookbook_id=? AND title_key=?").get(bookId, key);
+  const row = [chapter || "", r.title.trim(), key, JSON.stringify(r.ingredients), JSON.stringify(r.steps),
+    r.nutrition ? JSON.stringify(r.nutrition) : "", r.prep_min || 0, r.cook_min || 0];
+  if (!prev) {
+    db.prepare(`INSERT INTO cookbook_recipes (chapter,title,title_key,ingredients,steps,nutrition,prep_min,cook_min,cookbook_id,seq)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(...row, bookId, seq);
+    return;
+  }
+  const old = { ingredients: JSON.parse(prev.ingredients), steps: JSON.parse(prev.steps) };
+  if (fuller(old, r) === r && r !== old)
+    db.prepare(`UPDATE cookbook_recipes SET chapter=?,title=?,title_key=?,ingredients=?,steps=?,nutrition=?,prep_min=?,cook_min=? WHERE id=?`)
+      .run(...row, prev.id);
+}
+
+// One reader for the whole server, one part at a time: steady on cost and on
+// rate limits. It drains every book with parts to read, then sleeps until the
+// next upload (or the next start, which resumes anything half-read).
+let bookReaderBusy = false;
+async function readCookbooks() {
+  if (bookReaderBusy) return;
+  bookReaderBusy = true;
+  try {
+    for (;;) {
+      const part = db.prepare(`SELECT p.* FROM cookbook_parts p JOIN cookbooks b ON b.id=p.cookbook_id
+        WHERE p.state='todo' AND b.status='reading' ORDER BY b.id, p.seq LIMIT 1`).get();
+      if (!part) break;
+      const book = db.prepare("SELECT * FROM cookbooks WHERE id=?").get(part.cookbook_id);
+      if (!process.env.ANTHROPIC_API_KEY) {
+        db.prepare("UPDATE cookbooks SET status='failed', error=? WHERE id=?").run("The server has no ANTHROPIC_API_KEY.", book.id);
+        continue;
+      }
+      let result;
+      try { result = await readBookPart(book, part); }
+      catch (e) {
+        const tries = part.tries + 1;
+        console.error(`[cookbook ${book.id}] part ${part.seq} failed (try ${tries}):`, e.message);
+        db.prepare("UPDATE cookbook_parts SET tries=?, state=? WHERE id=?").run(tries, tries >= 3 ? "failed" : "todo", part.id);
+        if (tries < 3) await new Promise((r) => setTimeout(r, 2000 * tries));
+        finishIfDone(book.id);
+        continue;
+      }
+      if (!db.prepare("SELECT 1 FROM cookbooks WHERE id=?").get(book.id)) continue; // deleted while reading
+      if (result.tooBig) {
+        const halves = await halvePart(part).catch(() => null);
+        if (halves && halves.length === 2) {
+          // the second half reads between this part and the next, wherever that is
+          const next = db.prepare("SELECT MIN(seq) AS s FROM cookbook_parts WHERE cookbook_id=? AND seq>?").get(book.id, part.seq).s;
+          const mid = (part.seq + (next ?? part.seq + 1)) / 2;
+          db.transaction(() => {
+            db.prepare("DELETE FROM cookbook_parts WHERE id=?").run(part.id);
+            const ins = db.prepare("INSERT INTO cookbook_parts (cookbook_id,seq,chapter,kind,body) VALUES (?,?,?,?,?)");
+            ins.run(book.id, part.seq, part.chapter, part.kind, halves[0].body);
+            ins.run(book.id, mid, part.chapter, part.kind, halves[1].body);
+            db.prepare("UPDATE cookbooks SET parts_total=parts_total+1 WHERE id=?").run(book.id);
+          })();
+        } else {
+          db.prepare("UPDATE cookbook_parts SET state='failed' WHERE id=?").run(part.id);
+        }
+        finishIfDone(book.id);
+        continue;
+      }
+      db.transaction(() => {
+        // the chapter the reader saw beats the part's (a part can span chapters; a PDF part only knows its pages)
+        result.recipes.forEach((r, i) => storeBookRecipe(book.id, part.seq + i / 1000, r.chapter || part.chapter, r));
+        // a part that was read has done its job: drop its text, keep the row
+        db.prepare("UPDATE cookbook_parts SET state='done', body='' WHERE id=?").run(part.id);
+      })();
+      finishIfDone(book.id);
+    }
+  } finally { bookReaderBusy = false; }
+}
+function finishIfDone(bookId) {
+  const c = db.prepare(`SELECT SUM(state='done') AS done, SUM(state='failed') AS failed, SUM(state='todo') AS todo
+    FROM cookbook_parts WHERE cookbook_id=?`).get(bookId);
+  db.prepare("UPDATE cookbooks SET parts_done=?, parts_failed=? WHERE id=?").run(c.done || 0, c.failed || 0, bookId);
+  if (!c.todo) {
+    const n = db.prepare("SELECT COUNT(*) AS n FROM cookbook_recipes WHERE cookbook_id=?").get(bookId).n;
+    const why = c.failed ? "The book couldn't be read just now — try again in a while." : "No recipes were found in this book.";
+    db.prepare("UPDATE cookbooks SET status=?, error=? WHERE id=? AND status='reading'")
+      .run(n ? "ready" : "failed", n ? "" : why, bookId);
+  }
+}
+setTimeout(() => readCookbooks().catch((e) => console.error("[cookbook]", e)), 3000); // resume after a restart
+
+// Turn an uploaded file into a title, an author and parts to read.
+async function cookbookFromFile(buf, filename) {
+  const name = String(filename || "").replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " ").trim();
+  const isPdf = buf.slice(0, 5).toString("latin1") === "%PDF-";
+  const isZip = buf[0] === 0x50 && buf[1] === 0x4b;
+  if (isZip) {
+    let files;
+    try { files = unzipSync(new Uint8Array(buf)); } catch { throw new Error("That EPUB file is damaged."); }
+    const book = parseEpub(files);
+    const parts = splitIntoParts(book.docs).map((p) => ({ ...p, kind: "text", body: p.text }));
+    return { title: book.title || name || "Untitled cookbook", author: book.author, parts };
+  }
+  if (isPdf) {
+    let src;
+    try { src = await PDFDocument.load(buf); }
+    catch (e) { throw new Error(/encrypt/i.test(e.message) ? "That PDF is locked (copy-protected), so it can't be read." : "That PDF file is damaged."); }
+    const parts = [];
+    for (const [a, b] of pdfRanges(src.getPageCount(), 10)) {
+      const out = await PDFDocument.create();
+      const pages = await out.copyPages(src, Array.from({ length: b - a }, (_, i) => a + i));
+      pages.forEach((pg) => out.addPage(pg));
+      parts.push({ chapter: `pages ${a + 1}–${b}`, kind: "pdf", body: toB64(await out.save()) });
+    }
+    return { title: (src.getTitle() || "").trim() || name || "Untitled cookbook", author: (src.getAuthor() || "").trim(), parts };
+  }
+  throw new Error("Add an EPUB or a PDF. (Kindle books are copy-protected and can't be read.)");
+}
+
+app.post("/api/cookbooks", requireAuth, express.raw({ type: () => true, limit: "60mb" }), async (req, res) => {
+  if (!process.env.ANTHROPIC_API_KEY) return res.status(500).json({ error: "ANTHROPIC_API_KEY not set on the server" });
+  const buf = Buffer.isBuffer(req.body) ? req.body : null;
+  if (!buf || buf.length < 100) return res.status(400).json({ error: "No file arrived." });
+  let book;
+  let filename = req.get("x-filename") || "";
+  try { filename = decodeURIComponent(filename); } catch {}
+  try { book = await cookbookFromFile(buf, filename); }
+  catch (e) { return res.status(422).json({ error: e.message }); }
+  if (!book.parts.length) return res.status(422).json({ error: "No text could be found in that book." });
+  if (book.parts.length > MAX_PARTS) return res.status(413).json({ error: "That book is too big to read here." });
+  const id = db.transaction(() => {
+    const info = db.prepare("INSERT INTO cookbooks (title,author,added_by,created,status,parts_total) VALUES (?,?,?,?, 'reading', ?)")
+      .run(book.title.slice(0, 200), (book.author || "").slice(0, 200), req.userId, Date.now(), book.parts.length);
+    const ins = db.prepare("INSERT INTO cookbook_parts (cookbook_id,seq,chapter,kind,body) VALUES (?,?,?,?,?)");
+    book.parts.forEach((p, i) => ins.run(info.lastInsertRowid, i, (p.chapter || "").slice(0, 200), p.kind, p.body));
+    return info.lastInsertRowid;
+  })();
+  console.log(`[cookbook ${id}] "${book.title}" added: ${book.parts.length} part(s) to read`);
+  readCookbooks().catch((e) => console.error("[cookbook]", e));
+  res.json({ id, title: book.title, parts: book.parts.length });
+});
+
+app.get("/api/cookbooks", requireAuth, (req, res) => {
+  res.json(db.prepare(`SELECT b.id,b.title,b.author,b.created,b.status,b.parts_total,b.parts_done,b.parts_failed,b.error,
+      u.username AS added_by_name, b.added_by=? AS is_owner,
+      (SELECT COUNT(*) FROM cookbook_recipes r WHERE r.cookbook_id=b.id) AS recipe_count
+    FROM cookbooks b LEFT JOIN users u ON u.id=b.added_by ORDER BY b.title COLLATE NOCASE`).all(req.userId)
+    .map((b) => ({ ...b, is_owner: !!b.is_owner })));
+});
+
+// A book's recipes, light: enough to list, search and show "can make".
+const bookRecipeRow = (r) => ({ id: r.id, cookbook_id: r.cookbook_id, chapter: r.chapter, title: r.title,
+  ingredients: JSON.parse(r.ingredients || "[]"), prep_min: r.prep_min, cook_min: r.cook_min,
+  saved_id: r.saved_id || null, book_title: r.book_title });
+app.get("/api/cookbooks/:id/recipes", requireAuth, (req, res) => {
+  const book = db.prepare("SELECT id FROM cookbooks WHERE id=?").get(req.params.id);
+  if (!book) return res.status(404).json({ error: "cookbook not found" });
+  res.json(db.prepare(`SELECT r.*, (SELECT s.id FROM recipes s WHERE s.user_id=? AND s.from_book_recipe=r.id LIMIT 1) AS saved_id
+    FROM cookbook_recipes r WHERE r.cookbook_id=? ORDER BY r.seq`).all(req.userId, book.id).map(bookRecipeRow));
+});
+
+// Search every cookbook at once: recipe titles and ingredient names.
+app.get("/api/cookbook-search", requireAuth, (req, res) => {
+  const q = String(req.query.q || "").trim().toLowerCase();
+  if (q.length < 2) return res.json([]);
+  const like = `%${q.replace(/[%_\\]/g, (c) => "\\" + c)}%`;
+  res.json(db.prepare(`SELECT r.*, b.title AS book_title,
+      (SELECT s.id FROM recipes s WHERE s.user_id=? AND s.from_book_recipe=r.id LIMIT 1) AS saved_id
+    FROM cookbook_recipes r JOIN cookbooks b ON b.id=r.cookbook_id
+    WHERE lower(r.title) LIKE ? ESCAPE '\\' OR lower(r.ingredients) LIKE ? ESCAPE '\\'
+    ORDER BY (lower(r.title) LIKE ? ESCAPE '\\') DESC, r.title COLLATE NOCASE LIMIT 100`)
+    .all(req.userId, like, like, like).map(bookRecipeRow));
+});
+
+app.get("/api/cookbook-recipes/:id", requireAuth, (req, res) => {
+  const r = db.prepare(`SELECT r.*, b.title AS book_title, b.author AS book_author,
+      (SELECT s.id FROM recipes s WHERE s.user_id=? AND s.from_book_recipe=r.id LIMIT 1) AS saved_id
+    FROM cookbook_recipes r JOIN cookbooks b ON b.id=r.cookbook_id WHERE r.id=?`).get(req.userId, req.params.id);
+  if (!r) return res.status(404).json({ error: "recipe not found" });
+  res.json({ id: r.id, cookbook_id: r.cookbook_id, chapter: r.chapter, title: r.title,
+    book_title: r.book_title, book_author: r.book_author, saved_id: r.saved_id || null, is_book_view: true,
+    ingredients: JSON.parse(r.ingredients), steps: JSON.parse(r.steps),
+    nutrition: r.nutrition ? JSON.parse(r.nutrition) : null, prep_min: r.prep_min, cook_min: r.cook_min, photos: [] });
+});
+
+// Copy a cookbook recipe into your own recipes. Saving twice gives back the
+// copy you already have rather than a second one.
+app.post("/api/cookbook-recipes/:id/save", requireAuth, (req, res) => {
+  const r = db.prepare("SELECT r.*, b.title AS book_title FROM cookbook_recipes r JOIN cookbooks b ON b.id=r.cookbook_id WHERE r.id=?").get(req.params.id);
+  if (!r) return res.status(404).json({ error: "recipe not found" });
+  const have = db.prepare("SELECT id FROM recipes WHERE user_id=? AND from_book_recipe=?").get(req.userId, r.id);
+  if (have) return res.json({ id: have.id, already: true });
+  const info = db.prepare(`INSERT INTO recipes (title,source_url,ingredients,steps,created,nutrition,photos,prep_min,cook_min,user_id,from_book_recipe)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(r.title, "", r.ingredients, r.steps, Date.now(), r.nutrition || "", "",
+    r.prep_min || 0, r.cook_min || 0, req.userId, r.id);
+  res.json({ id: info.lastInsertRowid });
+});
+
+// The person who added a book can rename it or take it away. Copies people
+// saved to their own recipes stay theirs.
+app.patch("/api/cookbooks/:id", requireAuth, (req, res) => {
+  const title = String(req.body.title ?? "").trim(), author = String(req.body.author ?? "").trim();
+  if (!title) return res.status(400).json({ error: "title required" });
+  const info = db.prepare("UPDATE cookbooks SET title=?, author=? WHERE id=? AND added_by=?")
+    .run(title.slice(0, 200), author.slice(0, 200), req.params.id, req.userId);
+  if (!info.changes) return res.status(404).json({ error: "cookbook not found" });
+  res.json({ ok: true });
+});
+app.delete("/api/cookbooks/:id", requireAuth, (req, res) => {
+  const book = db.prepare("SELECT id FROM cookbooks WHERE id=? AND added_by=?").get(req.params.id, req.userId);
+  if (!book) return res.status(404).json({ error: "cookbook not found" });
+  db.transaction(() => {
+    db.prepare("DELETE FROM cookbook_parts WHERE cookbook_id=?").run(book.id);
+    db.prepare("DELETE FROM cookbook_recipes WHERE cookbook_id=?").run(book.id);
+    db.prepare("DELETE FROM cookbooks WHERE id=?").run(book.id);
+  })();
+  res.json({ ok: true });
+});
+// Try the parts that failed again (a network blip, a rate limit).
+app.post("/api/cookbooks/:id/retry", requireAuth, (req, res) => {
+  const book = db.prepare("SELECT id FROM cookbooks WHERE id=?").get(req.params.id);
+  if (!book) return res.status(404).json({ error: "cookbook not found" });
+  const n = db.prepare("UPDATE cookbook_parts SET state='todo', tries=0 WHERE cookbook_id=? AND state='failed' AND body<>''").run(book.id).changes;
+  if (n) {
+    db.prepare("UPDATE cookbooks SET status='reading', error='' WHERE id=?").run(book.id);
+    finishIfDone(book.id);
+    readCookbooks().catch((e) => console.error("[cookbook]", e));
+  }
+  res.json({ ok: true, retried: n });
 });
 
 // Estimate prep/cook time for an existing recipe that predates the feature.
