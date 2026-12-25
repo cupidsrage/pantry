@@ -20,6 +20,8 @@ import { readBackup, planRestore, describeRestore, BACKUP_VERSION } from "./lib/
 import { cleanOps } from "./lib/offline.js";
 import { parseEpub, splitIntoParts, halve, titleKey, fuller, usableRecipe, pdfRanges, MAX_PARTS } from "./lib/cookbook.js";
 import { unzipSync } from "fflate";
+import { WIKIBOOKS_API, WIKIBOOKS_LICENSE, GUTENBERG_LICENSE, GUTENBERG_BOOKS, USER_AGENT, LIBRARY_BOOKS,
+  bookFor, bookTitle, pageText, sourcesIn, worthReading, gutenbergEpubUrl, recipeSummary } from "./lib/library.js";
 import { PDFDocument } from "pdf-lib";
 import { speakable } from "./lib/speech.js";
 import { readWalmartLink, resolveShortLink, productKey } from "./lib/walmart.js";
@@ -331,6 +333,12 @@ function migrate() {
   if (!columns("list").includes("section")) db.exec(`ALTER TABLE list ADD COLUMN section TEXT DEFAULT ''`);
   // recipes: the cookbook recipe a saved recipe was copied from, if any
   if (!columns("recipes").includes("from_book_recipe")) db.exec(`ALTER TABLE recipes ADD COLUMN from_book_recipe INTEGER DEFAULT 0`);
+  // cookbooks from the free recipe library: where they came from, their licence,
+  // and each recipe's own page (attribution, and the "source" link)
+  const cb = columns("cookbooks");
+  if (!cb.includes("license")) db.exec(`ALTER TABLE cookbooks ADD COLUMN license TEXT DEFAULT ''`);
+  if (!cb.includes("library_key")) db.exec(`ALTER TABLE cookbooks ADD COLUMN library_key TEXT DEFAULT ''`);
+  if (!columns("cookbook_recipes").includes("source_url")) db.exec(`ALTER TABLE cookbook_recipes ADD COLUMN source_url TEXT DEFAULT ''`);
 }
 migrate();
 backfillWater();
@@ -1376,6 +1384,7 @@ Book rules:
 - Skip everything that isn't a recipe: introductions, stories, tips, indexes, tables of contents, menus that only list other recipes.
 - A sub-recipe printed inside another (a sauce or dough) stays part of that recipe.
 - Also give each recipe "ch": the book's chapter or section it sits under ("Soups", "Weeknight Dinners"), or "" if there is none.
+- If a recipe starts with a "## Name" line and a "Source:" line, use that name as its title and give the source link exactly as "src".
 If there are no complete recipes, return {"r":[]}.
 ${note}`;
 
@@ -1398,8 +1407,10 @@ async function readBookPart(book, part) {
     obj = JSON.parse(raw.slice(f, l + 1)); // throws: counts as a failed try
   }
   const list = Array.isArray(obj.r) ? obj.r : [];
-  return { recipes: list.map((x) => ({ ...expandParsed(x, []), chapter: typeof x.ch === "string" ? x.ch.trim().slice(0, 120) : "" }))
-    .filter(usableRecipe) };
+  // A recipe may only claim a source link that is really in its part.
+  const links = part.kind === "text" ? sourcesIn(part.body) : [];
+  return { recipes: list.map((x) => ({ ...expandParsed(x, []), chapter: typeof x.ch === "string" ? x.ch.trim().slice(0, 120) : "",
+    source_url: links.includes(x.src) ? x.src : "" })).filter(usableRecipe) };
 }
 
 // Split a part in two (text at a heading or paragraph; PDF by pages).
@@ -1424,15 +1435,22 @@ function storeBookRecipe(bookId, seq, chapter, r) {
   const key = titleKey(r.title);
   const prev = db.prepare("SELECT * FROM cookbook_recipes WHERE cookbook_id=? AND title_key=?").get(bookId, key);
   const row = [chapter || "", r.title.trim(), key, JSON.stringify(r.ingredients), JSON.stringify(r.steps),
-    r.nutrition ? JSON.stringify(r.nutrition) : "", r.prep_min || 0, r.cook_min || 0];
+    r.nutrition ? JSON.stringify(r.nutrition) : "", r.prep_min || 0, r.cook_min || 0, r.source_url || ""];
   if (!prev) {
-    db.prepare(`INSERT INTO cookbook_recipes (chapter,title,title_key,ingredients,steps,nutrition,prep_min,cook_min,cookbook_id,seq)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(...row, bookId, seq);
+    db.prepare(`INSERT INTO cookbook_recipes (chapter,title,title_key,ingredients,steps,nutrition,prep_min,cook_min,source_url,cookbook_id,seq)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(...row, bookId, seq);
+    return;
+  }
+  // Two different recipes with one name (two pages both called "Pancakes"):
+  // each keeps its own page, so a second reading with another source is kept too.
+  if (r.source_url && prev.source_url && r.source_url !== prev.source_url) {
+    db.prepare(`INSERT INTO cookbook_recipes (chapter,title,title_key,ingredients,steps,nutrition,prep_min,cook_min,source_url,cookbook_id,seq)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(...row, bookId, seq);
     return;
   }
   const old = { ingredients: JSON.parse(prev.ingredients), steps: JSON.parse(prev.steps) };
   if (fuller(old, r) === r && r !== old)
-    db.prepare(`UPDATE cookbook_recipes SET chapter=?,title=?,title_key=?,ingredients=?,steps=?,nutrition=?,prep_min=?,cook_min=? WHERE id=?`)
+    db.prepare(`UPDATE cookbook_recipes SET chapter=?,title=?,title_key=?,ingredients=?,steps=?,nutrition=?,prep_min=?,cook_min=?,source_url=? WHERE id=?`)
       .run(...row, prev.id);
 }
 
@@ -1534,6 +1552,55 @@ async function cookbookFromFile(buf, filename) {
   throw new Error("Add an EPUB or a PDF. (Kindle books are copy-protected and can't be read.)");
 }
 
+// Store a book and its parts, and wake the reader.
+function createCookbook({ title, author = "", addedBy, parts, license = "", libraryKey = "" }) {
+  const id = db.transaction(() => {
+    const info = db.prepare("INSERT INTO cookbooks (title,author,added_by,created,status,parts_total,license,library_key) VALUES (?,?,?,?, 'reading', ?,?,?)")
+      .run(String(title).slice(0, 200), String(author || "").slice(0, 200), addedBy, Date.now(), parts.length, license, libraryKey);
+    const ins = db.prepare("INSERT INTO cookbook_parts (cookbook_id,seq,chapter,kind,body) VALUES (?,?,?,?,?)");
+    parts.forEach((p, i) => ins.run(info.lastInsertRowid, i, (p.chapter || "").slice(0, 200), p.kind, p.body));
+    return info.lastInsertRowid;
+  })();
+  console.log(`[cookbook ${id}] "${title}" added: ${parts.length} part(s) to read`);
+  readCookbooks().catch((e) => console.error("[cookbook]", e));
+  return id;
+}
+
+// Download a book from a link (EPUB or PDF), at most `max` bytes.
+async function fetchBookFile(url, max = 60 * 1024 * 1024) {
+  let u;
+  try { u = new URL(url); } catch { throw new Error("That isn't a web address."); }
+  if (!/^https?:$/.test(u.protocol)) throw new Error("That isn't a web address.");
+  // Only the open internet: not this server or the network it sits on.
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  if (/^(localhost|.*\.local|.*\.internal)$/i.test(host) || /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.|::1$|f[cd][0-9a-f]{2}:)/i.test(host))
+    throw new Error("That address can't be fetched.");
+  const r = await fetch(u, { headers: { "user-agent": USER_AGENT }, redirect: "follow", signal: AbortSignal.timeout(120000) });
+  if (!r.ok) throw new Error(`The link answered ${r.status}.`);
+  if (Number(r.headers.get("content-length")) > max) throw new Error("That file is over 60 MB — too big.");
+  const chunks = []; let size = 0;
+  for await (const c of r.body) {
+    size += c.length;
+    if (size > max) throw new Error("That file is over 60 MB — too big.");
+    chunks.push(c);
+  }
+  const name = decodeURIComponent(u.pathname.split("/").pop() || "");
+  return { buf: Buffer.concat(chunks), name };
+}
+
+app.post("/api/cookbooks/from-url", requireAuth, async (req, res) => {
+  if (!process.env.ANTHROPIC_API_KEY) return res.status(500).json({ error: "ANTHROPIC_API_KEY not set on the server" });
+  let book;
+  try {
+    const { buf, name } = await fetchBookFile(String(req.body.url || "").trim());
+    book = await cookbookFromFile(buf, name);
+  } catch (e) { return res.status(422).json({ error: e.name === "TimeoutError" ? "That download took too long." : e.message }); }
+  if (!book.parts.length) return res.status(422).json({ error: "No text could be found in that book." });
+  if (book.parts.length > MAX_PARTS) return res.status(413).json({ error: "That book is too big to read here." });
+  const id = createCookbook({ title: book.title, author: book.author, addedBy: req.userId, parts: book.parts });
+  res.json({ id, title: book.title, parts: book.parts.length });
+});
+
 app.post("/api/cookbooks", requireAuth, express.raw({ type: () => true, limit: "60mb" }), async (req, res) => {
   if (!process.env.ANTHROPIC_API_KEY) return res.status(500).json({ error: "ANTHROPIC_API_KEY not set on the server" });
   const buf = Buffer.isBuffer(req.body) ? req.body : null;
@@ -1545,24 +1612,17 @@ app.post("/api/cookbooks", requireAuth, express.raw({ type: () => true, limit: "
   catch (e) { return res.status(422).json({ error: e.message }); }
   if (!book.parts.length) return res.status(422).json({ error: "No text could be found in that book." });
   if (book.parts.length > MAX_PARTS) return res.status(413).json({ error: "That book is too big to read here." });
-  const id = db.transaction(() => {
-    const info = db.prepare("INSERT INTO cookbooks (title,author,added_by,created,status,parts_total) VALUES (?,?,?,?, 'reading', ?)")
-      .run(book.title.slice(0, 200), (book.author || "").slice(0, 200), req.userId, Date.now(), book.parts.length);
-    const ins = db.prepare("INSERT INTO cookbook_parts (cookbook_id,seq,chapter,kind,body) VALUES (?,?,?,?,?)");
-    book.parts.forEach((p, i) => ins.run(info.lastInsertRowid, i, (p.chapter || "").slice(0, 200), p.kind, p.body));
-    return info.lastInsertRowid;
-  })();
-  console.log(`[cookbook ${id}] "${book.title}" added: ${book.parts.length} part(s) to read`);
-  readCookbooks().catch((e) => console.error("[cookbook]", e));
+  const id = createCookbook({ title: book.title, author: book.author, addedBy: req.userId, parts: book.parts });
   res.json({ id, title: book.title, parts: book.parts.length });
 });
 
 app.get("/api/cookbooks", requireAuth, (req, res) => {
   res.json(db.prepare(`SELECT b.id,b.title,b.author,b.created,b.status,b.parts_total,b.parts_done,b.parts_failed,b.error,
+      b.license, b.library_key <> '' AS is_library,
       u.username AS added_by_name, b.added_by=? AS is_owner,
       (SELECT COUNT(*) FROM cookbook_recipes r WHERE r.cookbook_id=b.id) AS recipe_count
     FROM cookbooks b LEFT JOIN users u ON u.id=b.added_by ORDER BY b.title COLLATE NOCASE`).all(req.userId)
-    .map((b) => ({ ...b, is_owner: !!b.is_owner })));
+    .map((b) => ({ ...b, is_owner: !!b.is_owner, is_library: !!b.is_library })));
 });
 
 // A book's recipes, light: enough to list, search and show "can make".
@@ -1590,12 +1650,13 @@ app.get("/api/cookbook-search", requireAuth, (req, res) => {
 });
 
 app.get("/api/cookbook-recipes/:id", requireAuth, (req, res) => {
-  const r = db.prepare(`SELECT r.*, b.title AS book_title, b.author AS book_author,
+  const r = db.prepare(`SELECT r.*, b.title AS book_title, b.author AS book_author, b.license AS book_license,
       (SELECT s.id FROM recipes s WHERE s.user_id=? AND s.from_book_recipe=r.id LIMIT 1) AS saved_id
     FROM cookbook_recipes r JOIN cookbooks b ON b.id=r.cookbook_id WHERE r.id=?`).get(req.userId, req.params.id);
   if (!r) return res.status(404).json({ error: "recipe not found" });
   res.json({ id: r.id, cookbook_id: r.cookbook_id, chapter: r.chapter, title: r.title,
-    book_title: r.book_title, book_author: r.book_author, saved_id: r.saved_id || null, is_book_view: true,
+    book_title: r.book_title, book_author: r.book_author, book_license: r.book_license || "", source_url: r.source_url || "",
+    saved_id: r.saved_id || null, is_book_view: true,
     ingredients: JSON.parse(r.ingredients), steps: JSON.parse(r.steps),
     nutrition: r.nutrition ? JSON.parse(r.nutrition) : null, prep_min: r.prep_min, cook_min: r.cook_min, photos: [] });
 });
@@ -1608,7 +1669,7 @@ app.post("/api/cookbook-recipes/:id/save", requireAuth, (req, res) => {
   const have = db.prepare("SELECT id FROM recipes WHERE user_id=? AND from_book_recipe=?").get(req.userId, r.id);
   if (have) return res.json({ id: have.id, already: true });
   const info = db.prepare(`INSERT INTO recipes (title,source_url,ingredients,steps,created,nutrition,photos,prep_min,cook_min,user_id,from_book_recipe)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(r.title, "", r.ingredients, r.steps, Date.now(), r.nutrition || "", "",
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(r.title, r.source_url || "", r.ingredients, r.steps, Date.now(), r.nutrition || "", "",
     r.prep_min || 0, r.cook_min || 0, req.userId, r.id);
   res.json({ id: info.lastInsertRowid });
 });
@@ -1644,6 +1705,150 @@ app.post("/api/cookbooks/:id/retry", requireAuth, (req, res) => {
     readCookbooks().catch((e) => console.error("[cookbook]", e));
   }
   res.json({ ok: true, retried: n });
+});
+
+// ---------- the free recipe library ----------
+// One tap for the server's owner (the first account) fills the Cookbooks tab
+// with openly licensed recipes: the Wikibooks Cookbook, sorted into books by
+// course, and a few public-domain classics from Project Gutenberg. Each book
+// is created once (library_key); running it again only adds what's missing.
+// Tests and trials can leave Gutenberg out, or fetch only a few Wikibooks pages.
+const gutenbergBooks = () => (process.env.LIBRARY_GUTENBERG === "off" ? [] : GUTENBERG_BOOKS);
+const WIKI_LIMIT = Number(process.env.LIBRARY_WIKI_LIMIT) || 6000;
+const isServerOwner = (userId) => db.prepare("SELECT MIN(id) AS id FROM users").get().id === userId;
+// Wikibooks is imported once: some books may stay empty (no drinks pages, say),
+// so "done" is recorded rather than worked out from which books exist.
+const wikibooksDone = () => !!db.prepare("SELECT 1 FROM data_fixes WHERE name='library:wikibooks'").get();
+let libraryJob = { running: false, stage: "", found: 0, fetched: 0, error: "" };
+
+// Wikimedia asks API users to go one request at a time and to back off when
+// told to ("429 Too many requests", or a maxlag error): wait as long as it
+// says (Retry-After), or longer each time, and keep going.
+const WIKI_GAP_MS = Number(process.env.WIKI_GAP_MS ?? 1000);
+// Wikimedia asks automated clients for a way to reach them, and treats those
+// that give one better. Off unless the server's owner sets it.
+const WIKI_UA = process.env.WIKIMEDIA_CONTACT ? USER_AGENT.replace(/\)$/, `; ${process.env.WIKIMEDIA_CONTACT})`) : USER_AGENT;
+const wikiSleep = (ms) => new Promise((res) => setTimeout(res, ms));
+async function wikiGet(params) {
+  const u = new URL(process.env.WIKIBOOKS_API || WIKIBOOKS_API); // overridable for tests
+  for (const [k, v] of Object.entries({ format: "json", formatversion: "2", maxlag: "5", ...params })) u.searchParams.set(k, v);
+  for (let attempt = 1; ; attempt++) {
+    await wikiSleep(WIKI_GAP_MS);
+    let wait = 0, why = "";
+    try {
+      const r = await fetch(u, { headers: { "user-agent": WIKI_UA }, signal: AbortSignal.timeout(60000) });
+      const j = r.ok ? await r.json().catch(() => null) : null;
+      if (j && !j.error) return j;
+      why = j && j.error ? j.error.info || j.error.code : `Wikibooks answered ${r.status}`;
+      wait = (Number(r.headers.get("retry-after")) || 0) * 1000;
+    } catch (e) { why = e.message; }
+    if (attempt >= 8) throw new Error(why);
+    libraryJob.stage = `Wikibooks asked us to slow down — waiting`;
+    await wikiSleep(Math.max(wait, Math.min(300000, 15000 * 2 ** (attempt - 1))));
+  }
+}
+// Follow a query's "continue" to the end, merging page data by title.
+async function wikiQueryAll(params, into = new Map()) {
+  let cont = {};
+  do {
+    const j = await wikiGet({ action: "query", ...params, ...cont });
+    for (const p of (j.query && j.query.pages) || []) {
+      const have = into.get(p.title) || { title: p.title, wikitext: "", categories: [] };
+      const rev = p.revisions && p.revisions[0];
+      const content = rev && (rev.slots ? rev.slots.main && rev.slots.main.content : rev.content);
+      if (content) have.wikitext = content;
+      if (p.categories) have.categories.push(...p.categories.map((c) => c.title));
+      into.set(p.title, have);
+    }
+    cont = j.continue || null;
+  } while (cont);
+  return into;
+}
+// Every recipe page: the members of Category:Recipes and its sub-categories.
+async function wikiRecipeTitles(limit = 6000) {
+  const seen = new Set(), titles = new Set(), queue = [["Category:Recipes", 0]];
+  while (queue.length && titles.size < limit) {
+    const [cat, depth] = queue.shift();
+    if (seen.has(cat)) continue;
+    seen.add(cat);
+    let cont = {};
+    do {
+      const j = await wikiGet({ action: "query", list: "categorymembers", cmtitle: cat, cmtype: "page|subcat", cmlimit: "500", ...cont });
+      for (const m of (j.query && j.query.categorymembers) || []) {
+        if (m.ns === 14) { if (depth < 3) queue.push([m.title, depth + 1]); }
+        else if (m.ns === 102 && /^Cookbook:/.test(m.title)) titles.add(m.title);
+      }
+      cont = j.continue || null;
+      libraryJob.found = titles.size;
+    } while (cont && titles.size < limit);
+  }
+  return [...titles].slice(0, limit);
+}
+
+async function importWikibooks(ownerId) {
+  if (wikibooksDone()) return;
+  const done = new Set(db.prepare("SELECT library_key FROM cookbooks WHERE library_key LIKE 'wikibooks:%'").all().map((r) => r.library_key));
+  libraryJob.stage = "Finding Wikibooks recipes";
+  const titles = await wikiRecipeTitles(WIKI_LIMIT);
+  // Each page's source text and categories, 50 pages a request.
+  const pages = new Map();
+  for (let i = 0; i < titles.length; i += 50) {
+    libraryJob.stage = "Downloading Wikibooks recipes";
+    await wikiQueryAll({ prop: "revisions|categories", rvprop: "content", rvslots: "main", cllimit: "max", clshow: "!hidden",
+      titles: titles.slice(i, i + 50).join("|"), redirects: "1" }, pages);
+    libraryJob.fetched = Math.min(titles.length, i + 50);
+  }
+  // Sort into books, then store each book (that isn't in yet) for reading.
+  const byBook = new Map();
+  for (const p of pages.values()) {
+    if (!worthReading(p.wikitext)) continue;
+    // the summary box's course ("Dessert recipes") is the surest guide to a page's book
+    const course = recipeSummary(p.wikitext).category;
+    const key = bookFor(p.categories, p.title, course);
+    if (!byBook.has(key)) byBook.set(key, []);
+    byBook.get(key).push({ chapter: "", text: pageText(p.title, p.wikitext) });
+  }
+  for (const b of LIBRARY_BOOKS) {
+    const docs = byBook.get(b.key);
+    if (!docs || done.has(`wikibooks:${b.key}`)) continue;
+    docs.sort((x, y) => x.text.localeCompare(y.text));
+    const parts = splitIntoParts(docs).map((p) => ({ ...p, kind: "text", body: p.text }));
+    createCookbook({ title: bookTitle(b.key), author: "Wikibooks contributors", addedBy: ownerId, parts,
+      license: WIKIBOOKS_LICENSE, libraryKey: `wikibooks:${b.key}` });
+  }
+  db.prepare("INSERT OR REPLACE INTO data_fixes (name, ran_at) VALUES ('library:wikibooks', ?)").run(new Date().toISOString());
+}
+
+async function importGutenberg(ownerId) {
+  for (const g of gutenbergBooks()) {
+    const key = `gutenberg:${g.id}`;
+    if (db.prepare("SELECT 1 FROM cookbooks WHERE library_key=?").get(key)) continue;
+    libraryJob.stage = `Downloading “${g.title}”`;
+    try {
+      const { buf } = await fetchBookFile(gutenbergEpubUrl(g.id));
+      const book = await cookbookFromFile(buf, g.title);
+      createCookbook({ title: g.title, author: g.author || book.author, addedBy: ownerId, parts: book.parts,
+        license: GUTENBERG_LICENSE, libraryKey: key });
+    } catch (e) { console.error(`[library] ${g.title}:`, e.message); }
+  }
+}
+
+app.get("/api/library", requireAuth, (req, res) => {
+  const have = new Set(db.prepare("SELECT library_key FROM cookbooks WHERE library_key <> ''").all().map((r) => r.library_key));
+  const complete = wikibooksDone() && gutenbergBooks().every((g) => have.has(`gutenberg:${g.id}`));
+  res.json({ can_import: isServerOwner(req.userId), complete, books: have.size, ...libraryJob });
+});
+app.post("/api/library/import", requireAuth, (req, res) => {
+  if (!isServerOwner(req.userId)) return res.status(403).json({ error: "Only the server's owner can add the library." });
+  if (!process.env.ANTHROPIC_API_KEY) return res.status(500).json({ error: "ANTHROPIC_API_KEY not set on the server" });
+  if (libraryJob.running) return res.json({ ok: true, running: true });
+  libraryJob = { running: true, stage: "Starting", found: 0, fetched: 0, error: "" };
+  (async () => {
+    try { await importGutenberg(req.userId); await importWikibooks(req.userId); libraryJob.stage = "Added — being read"; }
+    catch (e) { console.error("[library]", e); libraryJob.error = `Couldn't reach Wikibooks: ${e.message}`; }
+    finally { libraryJob.running = false; }
+  })();
+  res.json({ ok: true, running: true });
 });
 
 // Estimate prep/cook time for an existing recipe that predates the feature.

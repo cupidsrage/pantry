@@ -378,6 +378,32 @@ where it stopped; a part whose recipes don't fit in one reply is halved and
 read again, a failed part is retried, and a recipe read twice keeps its fuller
 reading. Reading a typical cookbook costs around a dollar of Claude usage (a long PDF a little more); it is read once, however many people use it.
 
+### The free recipe library
+
+The server's owner (the first account created) sees **🌍 Add the library** at
+the top of the Cookbooks tab. One tap fills the tab with openly licensed
+recipes, for everyone:
+
+- **Wikibooks Cookbook** — every page in its recipe category, sorted into
+  books by course (Breakfast, Soups & Stews, Salads, Breads, Desserts & Baking,
+  Drinks, Sauces, Starters, Vegetables & Sides, Pasta, Fish & Seafood, Main
+  Dishes, More Recipes). Shared under CC BY-SA 4.0: each recipe links to its
+  page and contributors, and keeps that link when someone saves it.
+- **Project Gutenberg classics** — *The Boston Cooking-School Cook Book*
+  (Fannie Farmer) and *The Virginia Housewife* (Mary Randolph), in the public
+  domain.
+
+It runs in the background: fetching takes a few minutes (Wikibooks is asked
+politely — one request at a time, backing off whenever it says "too many
+requests"), then the books are read like any other cookbook over a few hours.
+It costs roughly $10–20 of Claude credit, once. Running it again only adds what
+is missing. If Wikibooks keeps refusing, set `WIKIMEDIA_CONTACT` (an email or a
+web address) in the server's variables: Wikimedia asks automated tools for a
+contact and treats those that give one better.
+
+Any signed-in account can also add a book from a link (**…or paste a link to
+an EPUB or PDF**), for example any other free cookbook on Project Gutenberg.
+
 ## Look & settings
 
 The ⚙️ button beside the title opens **Settings**, where each choice applies as
